@@ -1,4 +1,4 @@
-# Personal Image Host
+# Image Host
 
 A small image-hosting service for a Debian 13 VPS, with a local MariaDB
 database, an upload page and an image manager. An optional Cloudflare Worker

@@ -8,7 +8,7 @@
     "connectionLimit": 10,
     "connectTimeout": 10000
   },
-  "domain": "https://images.example.com",
+  "domain": "https://images.your-domain.com",
 
   "host": "127.0.0.1",
   "port": 3000,
@@ -24,6 +24,20 @@
     "sslCertificateKey": null
   },
   "uploadsDir": "uploads",
+  "backup": {
+    "enabled": true,
+    "directory": "backups",
+    "retentionCount": 10,
+    "dailyAt": "03:00",
+    "maxUploadSizeMb": 1024,
+    "maxRestoreEntrySizeMb": 2048,
+    "maxRestoreTotalSizeMb": 4096
+  },
+  "rateLimits": {
+    "windowMinutes": 15,
+    "uploadRequestsPerWindow": 60,
+    "managementLoginRequestsPerWindow": 10
+  },
   "maxFileSizeMb": 25,
   "allowSvg": false,
   "publicIdLength": 6,

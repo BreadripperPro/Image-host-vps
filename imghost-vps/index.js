@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Personal image host for a VPS.
+ * Image host for a VPS.
  *
  * Start with:  node index.js
  *
@@ -36,6 +36,7 @@ async function main() {
   const session = require('./src/session');
   const { createApp } = require('./src/server');
   const { createConsoleHandler } = require('./src/console');
+  const { scheduleDaily } = require('./src/backup');
 
   // ---- 3. Connect to MySQL/MariaDB -------------------------------------
   try {
@@ -68,7 +69,9 @@ async function main() {
   const secret = session.loadOrCreateSecret(config.sessionSecretFile);
   const app = createApp(config, secret);
 
-  const server = app.listen(config.port, config.host, () => {
+  const server = app.listen(config.port, config.host, (err) => {
+    // Express 5 also calls this callback when binding fails.
+    if (err) return;
     logger.info(`Web server running on ${config.host}:${config.port} (${resolvedPort.source}).`);
     logger.info(`Domain: ${config.domain}`);
     logger.info(`Uploads directory: ${config.uploadsDir}`);
@@ -89,8 +92,9 @@ async function main() {
   server.headersTimeout = 66000;
 
   // ---- 6. Console commands ----------------------------------------------
-  const consoleHandler = createConsoleHandler(config);
+  const consoleHandler = createConsoleHandler(config, app.locals.createDataBackup);
   consoleHandler.attach();
+  scheduleDaily(config, logger, app.locals.createDataBackup);
 
   // ---- 7. Graceful shutdown ---------------------------------------------
   let shuttingDown = false;

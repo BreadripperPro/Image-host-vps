@@ -25,8 +25,11 @@
   let selected = new Set();
   let pendingDelete = [];
   let viewVersion = 0;
+  let authVersion = 0;
   let authenticated = false;
   let deleting = false;
+  let restoring = false;
+  let backupBusy = false;
 
   function showToast(text) {
     toast.textContent = text;
@@ -41,6 +44,13 @@
 
   function hideMsg(el) {
     el.className = 'msg';
+  }
+
+  function option(label, value) {
+    const item = document.createElement('option');
+    item.textContent = label;
+    item.value = value;
+    return item;
   }
 
   async function copyText(text) {
@@ -71,23 +81,34 @@
     return d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
   }
 
+  function clearGallery(label) {
+    images = [];
+    selected = new Set();
+    closeModal();
+    grid.innerHTML = '';
+    $('countLabel').textContent = label;
+    $('empty').style.display = 'none';
+    $('deleteSelectedBtn').disabled = true;
+    $('selectAllBtn').disabled = true;
+  }
+
   function setLoggedIn(state) {
     viewVersion += 1;
+    authVersion += 1;
     authenticated = state;
     loginView.style.display = state ? 'none' : '';
     managerView.style.display = state ? '' : 'none';
     $('logoutLink').style.display = state ? '' : 'none';
     if (!state) {
-      images = [];
-      selected = new Set();
-      closeModal();
-      grid.innerHTML = '';
-      $('countLabel').textContent = '';
-      $('empty').style.display = 'none';
-      $('deleteSelectedBtn').disabled = true;
-      $('selectAllBtn').disabled = true;
+      clearGallery('');
+      $('backupList').replaceChildren();
+      $('restoreBackupSelect').replaceChildren(option('No backups available', ''));
+      $('restoreBackupSelect').disabled = true;
+      $('restoreServerBackupBtn').disabled = true;
+      hideMsg($('backupMsg'));
       setDatabaseAccess({});
     }
+    updateRestoreControls();
   }
 
   function setDatabaseAccess(data) {
@@ -97,16 +118,16 @@
     $('databaseRecovery').hidden = !data.databaseRecovery;
   }
 
-  async function loadImages() {
+  async function loadImages(afterRestore = false) {
     const version = ++viewVersion;
     hideMsg($('managerMsg'));
-    images = [];
-    selected = new Set();
-    $('deleteSelectedBtn').disabled = true;
-    $('selectAllBtn').disabled = true;
-    $('empty').style.display = 'none';
-    $('countLabel').textContent = 'Loading…';
-    grid.innerHTML = '';
+    // A new login while a previous session's restore is still running must
+    // not populate the gallery with IDs from before the import.
+    if (restoring && !afterRestore) {
+      clearGallery('Reload the page after the restore finishes.');
+      return false;
+    }
+    clearGallery('Loading…');
 
     try {
       const res = await fetch('/api/manage/images', { credentials: 'same-origin' });
@@ -127,11 +148,173 @@
       $('countLabel').textContent = '';
       return false;
     } finally {
-      if (version === viewVersion) $('selectAllBtn').disabled = deleting || images.length === 0;
+      if (version === viewVersion) $('selectAllBtn').disabled = deleting || restoring || images.length === 0;
     }
   }
 
+  function formatFileSize(bytes) {
+    let size = Number(bytes);
+    if (!Number.isFinite(size) || size < 0) return 'Unknown size';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let unit = 0;
+    while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
+    return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
+  }
+
+  async function loadBackups() {
+    const version = authVersion;
+    const list = $('backupList');
+    list.replaceChildren();
+    const loading = document.createElement('p');
+    loading.className = 'hint';
+    loading.textContent = 'Loading backups…';
+    list.appendChild(loading);
+    try {
+      const res = await fetch('/api/manage/backups', { credentials: 'same-origin', cache: 'no-store' });
+      if (version !== authVersion || !authenticated) return false;
+      if (res.status === 401) { setLoggedIn(false); return false; }
+      const data = await res.json();
+      if (version !== authVersion || !authenticated) return false;
+      if (!res.ok || !data.ok) throw new Error(data.message || 'Could not load backups.');
+      list.replaceChildren();
+      const select = $('restoreBackupSelect');
+      select.replaceChildren(option(data.backups.length ? 'Select a backup…' : 'No backups available', ''));
+      for (const backup of data.backups) {
+        const row = document.createElement('div');
+        row.className = 'backup-row';
+        const info = document.createElement('div');
+        const name = document.createElement('div');
+        name.className = 'backup-name';
+        name.textContent = backup.name;
+        const meta = document.createElement('div');
+        meta.className = 'backup-meta';
+        const modified = new Date(backup.modifiedAt);
+        meta.textContent = `${formatFileSize(backup.size)} · ${Number.isNaN(modified.getTime()) ? '' : modified.toLocaleString()}`;
+        info.append(name, meta);
+        const download = document.createElement('a');
+        download.className = 'button sm';
+        download.href = `/api/manage/backups/${encodeURIComponent(backup.name)}/download`;
+        download.textContent = 'Download';
+        row.append(info, download);
+        list.appendChild(row);
+        select.appendChild(option(backup.name, backup.name));
+      }
+      if (!data.backups.length) {
+        const empty = document.createElement('p');
+        empty.className = 'hint';
+        empty.textContent = 'No server backups yet.';
+        list.appendChild(empty);
+      }
+      updateRestoreControls();
+      return true;
+    } catch (err) {
+      if (version !== authVersion || !authenticated) return false;
+      list.replaceChildren();
+      const message = document.createElement('p');
+      message.className = 'hint';
+      message.textContent = err.message;
+      list.appendChild(message);
+      return false;
+    }
+  }
+
+  function updateRestoreControls() {
+    const disabled = backupBusy || deleting || !authenticated;
+    const select = $('restoreBackupSelect');
+    select.disabled = disabled || select.childElementCount <= 1;
+    $('restoreServerBackupBtn').disabled = select.disabled || !select.value;
+    $('backupFile').disabled = disabled;
+    $('restoreConfigCheckbox').disabled = disabled;
+    $('restoreUploadedBackupBtn').disabled = disabled;
+  }
+
+  function setBackupBusy(state, button, label) {
+    backupBusy = state;
+    $('createBackupBtn').disabled = state;
+    updateRestoreControls();
+    if (button) button.innerHTML = state ? `<span class="spinner"></span>${label}` : label;
+  }
+
+  $('createBackupBtn').addEventListener('click', async () => {
+    if (backupBusy) return;
+    const version = authVersion;
+    const button = $('createBackupBtn');
+    setBackupBusy(true, button, 'Creating backup');
+    hideMsg($('backupMsg'));
+    try {
+      const res = await fetch('/api/manage/backups/create', { method: 'POST', credentials: 'same-origin' });
+      const data = await res.json().catch(() => ({}));
+      if (version !== authVersion || !authenticated) return;
+      if (res.status === 401) { setLoggedIn(false); return; }
+      if (!res.ok || !data.ok) throw new Error(data.message || 'Could not create a backup.');
+      setMsg($('backupMsg'), `Created ${data.name} (${data.images} images).`, 'success');
+      await loadBackups();
+    } catch (err) {
+      if (version === authVersion && authenticated) setMsg($('backupMsg'), err.message, 'error');
+    }
+    finally { setBackupBusy(false, button, 'Create backup now'); }
+  });
+
+  async function restoreBackup(filename, file) {
+    if (!authenticated || backupBusy || deleting || !filename) return;
+    const restoreConfig = $('restoreConfigCheckbox').checked;
+    if (!window.confirm(`Restore ${filename}? This replaces the current database and stored images${restoreConfig ? ' and restores saved settings (restart required)' : ''}.`)) return;
+    const version = authVersion;
+    const button = $(file ? 'restoreUploadedBackupBtn' : 'restoreServerBackupBtn');
+    // An import can reuse IDs even if we never receive the success response.
+    // Invalidate outstanding listings and confirmations before sending it.
+    restoring = true;
+    viewVersion += 1;
+    clearGallery('Restoring backup…');
+    hideMsg($('managerMsg'));
+    $('confirmDelete').disabled = true;
+    setBackupBusy(true, button, file ? 'Uploading and restoring' : 'Restoring backup');
+    hideMsg($('backupMsg'));
+    try {
+      const request = { method: 'POST', credentials: 'same-origin' };
+      if (file) {
+        request.body = new FormData();
+        request.body.append('backup', file, filename);
+        request.body.append('restoreConfig', String(restoreConfig));
+      } else {
+        request.headers = { 'Content-Type': 'application/json' };
+        request.body = JSON.stringify({ filename, restoreConfig });
+      }
+      const response = await fetch('/api/manage/backups/restore', request);
+      const data = await response.json().catch(() => ({}));
+      if (version !== authVersion || !authenticated) return;
+      if (response.status === 401) { setLoggedIn(false); return; }
+      if (!response.ok || !data.ok) throw new Error(data.message || 'Backup restore failed.');
+      if (file) $('backupUploadForm').reset();
+      setMsg($('backupMsg'), data.message || 'Backup restored.', 'success');
+      // Keep restart instructions visible if the imported tokens invalidate this session.
+      if (data.restartRequired) {
+        $('countLabel').textContent = 'Restore complete. Restart the service to apply restored settings.';
+        return;
+      }
+      await Promise.all([loadImages(true), loadBackups()]);
+    } catch (err) {
+      if (version !== authVersion || !authenticated) return;
+      setMsg($('backupMsg'), err.message, 'error');
+      $('countLabel').textContent = 'Verify the restore status, then reload the page to refresh images.';
+    } finally {
+      restoring = false;
+      $('confirmDelete').disabled = false;
+      $('selectAllBtn').disabled = !authenticated || images.length === 0;
+      setBackupBusy(false, button, file ? 'Restore uploaded ZIP' : 'Restore selected');
+    }
+  }
+
+  $('restoreServerBackupBtn').addEventListener('click', () => restoreBackup($('restoreBackupSelect').value));
+
+  $('backupUploadForm').addEventListener('submit', (event) => {
+    event.preventDefault();
+    const file = $('backupFile').files[0];
+    if (file) return restoreBackup(file.name, file);
+  });
+
   function render() {
+    const version = viewVersion;
     grid.innerHTML = '';
     $('empty').style.display = images.length ? 'none' : '';
     $('countLabel').textContent =
@@ -158,7 +341,7 @@
       pick.checked = selected.has(img.id);
       pick.title = 'Select';
       pick.addEventListener('change', () => {
-        if (deleting) return;
+        if (version !== viewVersion || deleting || restoring) { pick.checked = selected.has(img.id); return; }
         if (pick.checked) selected.add(img.id); else selected.delete(img.id);
         el.classList.toggle('sel', pick.checked);
         $('deleteSelectedBtn').disabled = selected.size === 0;
@@ -205,7 +388,7 @@
       const delBtn = document.createElement('button');
       delBtn.textContent = 'Delete';
       delBtn.className = 'danger';
-      delBtn.addEventListener('click', () => askDelete([img.id]));
+      delBtn.addEventListener('click', () => { if (version === viewVersion) askDelete([img.id]); });
 
       ops.append(openBtn, copyBtn, delBtn);
       body.append(name, url, meta, ops);
@@ -214,14 +397,14 @@
     });
     grid.appendChild(fragment);
 
-    $('deleteSelectedBtn').disabled = deleting || selected.size === 0;
-    $('selectAllBtn').disabled = deleting || images.length === 0;
+    $('deleteSelectedBtn').disabled = deleting || restoring || selected.size === 0;
+    $('selectAllBtn').disabled = deleting || restoring || images.length === 0;
   }
 
 
   /* ---------------- delete with confirmation ---------------- */
   function askDelete(ids) {
-    if (deleting || !ids.length) return;
+    if (!authenticated || restoring || deleting || !ids.length) return;
     pendingDelete = ids;
     const targetIds = new Set(ids);
     const targets = images.filter((i) => targetIds.has(i.id));
@@ -242,6 +425,7 @@
 
   function closeModal() {
     modal.classList.remove('show');
+    $('modalList').replaceChildren();
     pendingDelete = [];
   }
 
@@ -251,8 +435,9 @@
 
   $('confirmDelete').addEventListener('click', async () => {
     const ids = pendingDelete.slice();
-    if (deleting || !ids.length) return;
+    if (!authenticated || restoring || deleting || !ids.length) return;
     deleting = true;
+    updateRestoreControls();
     const version = viewVersion;
     let deletedCount = 0;
     let orphanCount = 0;
@@ -301,6 +486,7 @@
       setMsg($('managerMsg'), progress + err.message, 'error');
     } finally {
       deleting = false;
+      updateRestoreControls();
       $('confirmDelete').disabled = false;
       $('confirmDelete').textContent = 'Delete';
       $('deleteSelectedBtn').disabled = !authenticated || selected.size === 0;
@@ -311,11 +497,13 @@
   $('deleteSelectedBtn').addEventListener('click', () => askDelete([...selected]));
 
   $('selectAllBtn').addEventListener('click', () => {
-    if (deleting) return;
+    if (!authenticated || deleting || restoring || !images.length) return;
     const all = selected.size === images.length && images.length > 0;
     selected = all ? new Set() : new Set(images.map((i) => i.id));
     render();
   });
+
+  $('restoreBackupSelect').addEventListener('change', updateRestoreControls);
 
   document.querySelectorAll('[data-copy]').forEach((btn) => {
     btn.addEventListener('click', () => copyText($(btn.getAttribute('data-copy')).value));
@@ -349,7 +537,7 @@
       $('mcode').value = '';
       setLoggedIn(true);
       setDatabaseAccess(data);
-      await loadImages();
+      await Promise.all([loadImages(), loadBackups()]);
     } catch (err) {
       if (version !== viewVersion) return;
       setMsg($('loginMsg'), err.message, 'error');
@@ -362,7 +550,17 @@
   $('logoutLink').addEventListener('click', async (e) => {
     e.preventDefault();
     setLoggedIn(false);
-    await fetch('/api/manage/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+    const version = authVersion;
+    const button = $('loginForm').querySelector('button');
+    button.disabled = true;
+    try {
+      const response = await fetch('/api/manage/logout', { method: 'POST', credentials: 'same-origin' });
+      if (!response.ok || !(await response.json())?.ok) throw new Error('Logout not confirmed');
+    } catch {
+      if (version === authVersion) setMsg($('loginMsg'), 'Sign-out was not confirmed. Reload and retry, or revoke the management code over SSH.', 'error');
+    } finally {
+      if (version === authVersion) button.disabled = false;
+    }
   });
 
   // Restore an existing session on page load.
@@ -375,7 +573,7 @@
       if (data && data.authenticated) {
         setLoggedIn(true);
         setDatabaseAccess(data);
-        await loadImages();
+        await Promise.all([loadImages(), loadBackups()]);
       } else {
         setLoggedIn(false);
         setDatabaseAccess(data);

@@ -120,6 +120,8 @@ function page(scriptName, network) {
   element('uploadForm').reset = () => {
     for (const id of ['code', 'slug', 'file']) { element(id).value = ''; element(id).files = []; }
   };
+  element('backupUploadForm').reset = () => { element('backupFile').files = []; };
+  element('restoreConfigCheckbox').checked = true;
   const loginButton = new Element('button', 'loginSubmit');
   elements.set(loginButton.id, loginButton);
   loginButton.type = 'submit';
@@ -140,7 +142,7 @@ function page(scriptName, network) {
       querySelectorAll: () => [], addEventListener() {}, execCommand: () => true
     },
     window: {
-      isSecureContext: true, open() {}, scrollTo() {},
+      isSecureContext: true, open() {}, scrollTo() {}, confirm: () => true,
       addEventListener(type, handler) { windowEvents.set(type, handler); }
     },
     navigator: { clipboard: { writeText: async () => {} } },
@@ -185,6 +187,251 @@ async function selectAndDelete(ui) {
   await ui.fire('confirmDelete', 'click');
   await ui.settle();
 }
+
+test('manager lists and downloads server backups, creates one, and restores server or uploaded ZIPs', async () => {
+  const existing = { name: 'imagehost-data-20261202-20261202T030000000Z.zip', size: 1536, modifiedAt: '2026-12-02T03:00:00.000Z' };
+  let created = 0;
+  const restoreRequests = [];
+  const ui = page('manage.js', managerNetwork((url, init) => {
+    if (url === '/api/manage/images') return listReply([]);
+    if (url === '/api/manage/backups') return reply({ ok: true, backups: created ? [existing, { ...existing, name: 'imagehost-data-20261202-20261202T040000000Z.zip' }] : [existing] });
+    if (url === '/api/manage/backups/create') { created++; return reply({ ok: true, name: existing.name, images: 2 }, 201); }
+    if (url === '/api/manage/backups/restore') {
+      restoreRequests.push(init);
+      return reply({ ok: true, images: 2, message: 'Database and 2 images restored.' });
+    }
+    throw new Error(`Unexpected manager request: ${url}`);
+  }));
+  await ui.settle();
+  assert.equal(ui.element('backupList').children.length, 1);
+  assert.equal(ui.element('backupList').children[0].className, 'backup-row', ui.element('backupList').children[0].textContent);
+  assert.equal(ui.element('backupList').children[0].children.length, 2);
+  assert.equal(ui.element('backupList').children[0].children[1].href, `/api/manage/backups/${encodeURIComponent(existing.name)}/download`);
+
+  await ui.fire('createBackupBtn', 'click');
+  assert.match(ui.element('backupMsg').textContent, /Created .*\.zip/);
+  assert.equal(ui.element('backupList').children.length, 2);
+
+  ui.element('restoreBackupSelect').value = existing.name;
+  await ui.fire('restoreBackupSelect', 'change');
+  await ui.fire('restoreServerBackupBtn', 'click');
+  assert.deepEqual(JSON.parse(restoreRequests[0].body), { filename: existing.name, restoreConfig: true });
+  assert.match(ui.element('backupMsg').textContent, /restored/i);
+
+  const uploaded = file('external-backup.zip', 'application/zip');
+  ui.element('backupFile').files = [uploaded];
+  await ui.fire('backupUploadForm', 'submit');
+  assert.equal(restoreRequests.length, 2);
+  assert.equal(restoreRequests[1].body.get('backup'), uploaded);
+  assert.equal(restoreRequests[1].body.get('restoreConfig'), 'true');
+  assert.equal(restoreRequests[1].body.entries[0].filename, 'external-backup.zip');
+});
+
+test('manager sends the keep-config choice and retains restart instructions after config recovery', async () => {
+  let restoreRequest;
+  let imagesRequests = 0;
+  const ui = page('manage.js', managerNetwork((url, init) => {
+    if (url === '/api/manage/images') { imagesRequests++; return listReply([image(7)]); }
+    if (url === '/api/manage/backups') return reply({ ok: true, backups: [] });
+    if (url === '/api/manage/backups/restore') {
+      restoreRequest = init;
+      if (init.body.get('restoreConfig') === 'false') return reply({ ok: true, configRestored: false, restartRequired: false, message: 'Data restored. Current config kept.' });
+      return reply({ ok: true, configRestored: true, restartRequired: true, message: 'Config restored. Run systemctl restart imagehost.' });
+    }
+    throw new Error(`Unexpected request ${url}`);
+  }));
+  await ui.settle();
+  ui.element('restoreConfigCheckbox').checked = false;
+  ui.element('backupFile').files = [file('legacy.zip', 'application/zip')];
+  await ui.fire('backupUploadForm', 'submit');
+  assert.equal(restoreRequest.body.get('restoreConfig'), 'false');
+  assert.equal(imagesRequests, 2, 'data-only recovery reloads the gallery');
+  await ui.fire('selectAllBtn', 'click');
+  await ui.fire('deleteSelectedBtn', 'click');
+  assert.equal(ui.element('grid').children.length, 1);
+  assert.equal(ui.element('modal').classList.contains('show'), true);
+  ui.element('restoreConfigCheckbox').checked = true;
+  ui.element('backupFile').files = [file('saved-config.zip', 'application/zip')];
+  await ui.fire('backupUploadForm', 'submit');
+  assert.equal(restoreRequest.body.get('restoreConfig'), 'true');
+  assert.match(ui.element('backupMsg').textContent, /systemctl restart imagehost/);
+  assert.equal(imagesRequests, 2, 'a successful config restore keeps the restart notice instead of reauthenticating');
+  assert.equal(ui.element('restoreConfigCheckbox').disabled, false);
+  assert.equal(ui.element('grid').children.length, 0, 'old records cannot remain visible after restore reuses IDs');
+  assert.equal(ui.element('modal').classList.contains('show'), false);
+  assert.equal(ui.element('selectAllBtn').disabled, true);
+  assert.equal(ui.element('deleteSelectedBtn').disabled, true);
+  await ui.fire('deleteSelectedBtn', 'click');
+  await ui.fire('confirmDelete', 'click');
+  assert.equal(ui.requests.some(request => request.url === '/api/manage/delete'), false, 'pre-restore selections cannot delete restored records');
+});
+
+test('both restore paths discard pending deletes before importing and require fresh selection for reused IDs', async (t) => {
+  for (const source of ['server', 'upload']) {
+    await t.test(source, async () => {
+      let finishRestore;
+      let restored = false;
+      const ui = page('manage.js', managerNetwork((url) => {
+        if (url === '/api/manage/images') return listReply([{ ...image(7), filename: restored ? 'new.png' : 'old.png' }]);
+        if (url === '/api/manage/backups') return reply({ ok: true, backups: [{ name: 'saved.zip' }] });
+        if (url === '/api/manage/backups/restore') return new Promise(resolve => { finishRestore = resolve; });
+        throw new Error(`Unexpected request: ${url}`);
+      }));
+      await ui.settle();
+      await ui.fire('selectAllBtn', 'click');
+      await ui.fire('deleteSelectedBtn', 'click');
+      assert.equal(ui.element('modalList').children[0].textContent, 'old.png');
+      const oldDelete = ui.element('grid').querySelector('.danger').events.get('click')[0];
+      ui.element('restoreConfigCheckbox').checked = false;
+      ui.element('restoreBackupSelect').value = 'saved.zip';
+      await ui.fire('restoreBackupSelect', 'change');
+      ui.element('backupFile').files = [file('saved.zip', 'application/zip')];
+      const pending = source === 'server' ? ui.fire('restoreServerBackupBtn', 'click') : ui.fire('backupUploadForm', 'submit');
+      assert.equal(ui.element('grid').children.length, 0);
+      assert.equal(ui.element('modal').classList.contains('show'), false);
+      assert.equal(ui.element('modalList').children.length, 0);
+      assert.equal(ui.element('confirmDelete').disabled, true);
+      assert.equal(ui.element('selectAllBtn').disabled, true);
+      oldDelete();
+      await selectAndDelete(ui);
+      restored = true;
+      finishRestore(reply({ ok: true, restartRequired: false }));
+      await pending;
+      assert.equal(ui.element('grid').querySelector('.name').textContent, 'new.png');
+      assert.equal(ui.element('deleteSelectedBtn').disabled, true);
+      oldDelete();
+      await ui.fire('confirmDelete', 'click');
+      assert.equal(ui.requests.some(r => r.url === '/api/manage/delete'), false);
+      assert.equal(ui.element('selectAllBtn').disabled, false);
+      await ui.fire('selectAllBtn', 'click');
+      await ui.fire('deleteSelectedBtn', 'click');
+      assert.equal(ui.element('modalList').children[0].textContent, 'new.png');
+    });
+  }
+});
+
+test('an interrupted restore leaves old IDs unavailable even if a pre-import listing arrives late', async () => {
+  let finishListing;
+  const ui = page('manage.js', managerNetwork((url) => {
+    if (url === '/api/manage/images') return new Promise(resolve => { finishListing = resolve; });
+    if (url === '/api/manage/backups') return reply({ ok: true, backups: [] });
+    if (url === '/api/manage/backups/restore') throw new Error('Connection lost');
+    throw new Error(`Unexpected request: ${url}`);
+  }));
+  await ui.settle();
+  ui.element('backupFile').files = [file('saved.zip', 'application/zip')];
+  await ui.fire('backupUploadForm', 'submit');
+  finishListing(listReply([image(7)]));
+  await ui.settle();
+  assert.match(ui.element('backupMsg').textContent, /Connection lost/);
+  assert.match(ui.element('countLabel').textContent, /reload/i);
+  assert.equal(ui.element('grid').children.length, 0);
+  assert.equal(ui.element('selectAllBtn').disabled, true);
+  assert.equal(ui.element('restoreUploadedBackupBtn').disabled, false);
+  await selectAndDelete(ui);
+  assert.equal(ui.requests.some(r => r.url === '/api/manage/delete'), false);
+});
+
+test('deletion blocks both restore actions without disabling backup creation', async () => {
+  let finishDelete;
+  const ui = page('manage.js', managerNetwork((url) => {
+    if (url === '/api/manage/images') return listReply([image(7)]);
+    if (url === '/api/manage/backups') return reply({ ok: true, backups: [{ name: 'saved.zip' }] });
+    if (url === '/api/manage/delete') return new Promise(resolve => { finishDelete = resolve; });
+    throw new Error(`Unexpected request: ${url}`);
+  }));
+  await ui.settle();
+  ui.element('restoreBackupSelect').value = 'saved.zip';
+  await ui.fire('restoreBackupSelect', 'change');
+  ui.element('backupFile').files = [file('saved.zip', 'application/zip')];
+  await ui.fire('selectAllBtn', 'click');
+  await ui.fire('deleteSelectedBtn', 'click');
+  const pending = ui.fire('confirmDelete', 'click');
+  await ui.fire('cancelDelete', 'click');
+  assert.equal(ui.element('restoreServerBackupBtn').disabled, true);
+  assert.equal(ui.element('restoreUploadedBackupBtn').disabled, true);
+  assert.equal(ui.element('createBackupBtn').disabled, false);
+  await ui.fire('restoreServerBackupBtn', 'click');
+  await ui.fire('backupUploadForm', 'submit');
+  assert.equal(ui.requests.some(r => r.url === '/api/manage/backups/restore'), false);
+  finishDelete(reply({ ok: false, message: 'Delete failed.' }, 500));
+  await pending;
+  assert.equal(ui.element('restoreServerBackupBtn').disabled, false);
+  assert.equal(ui.element('restoreUploadedBackupBtn').disabled, false);
+});
+
+test('manager discards backup list responses after logout and stale 401s after a newer login', async (t) => {
+  for (const status of [200, 401]) {
+    await t.test(String(status), async () => {
+      let completeFirstList;
+      let requests = 0;
+      const backup = { name: 'imagehost-data-20261202-20261202T030000000Z.zip', size: 10, modifiedAt: '2026-12-02T03:00:00Z' };
+      const ui = page('manage.js', managerNetwork((url) => {
+        if (url === '/api/manage/images') return listReply([]);
+        assert.equal(url, '/api/manage/backups');
+        if (++requests === 1) return new Promise(resolve => { completeFirstList = resolve; });
+        return reply({ ok: true, backups: [] });
+      }));
+      await ui.settle();
+      await ui.fire('logoutLink', 'click');
+      if (status === 401) {
+        ui.element('mcode').value = 'ABCD-2345';
+        await ui.fire('loginForm', 'submit');
+      }
+      completeFirstList(reply({ ok: status === 200, backups: [backup] }, status));
+      await ui.settle();
+      assert.equal(ui.element('managerView').style.display, status === 401 ? '' : 'none');
+      assert.equal(ui.element('backupList').querySelectorAll('.backup-row').length, 0);
+      assert.equal(ui.element('restoreBackupSelect').children.some(item => item.value === backup.name), false);
+    });
+  }
+});
+
+test('manager ignores backup mutation responses belonging to a logged-out session', async (t) => {
+  for (const operation of ['create', 'restore']) {
+    await t.test(operation, async () => {
+      let completeMutation;
+      let lists = 0;
+      const ui = page('manage.js', managerNetwork((url) => {
+        if (url === '/api/manage/images') return listReply([image(7)]);
+        if (url === '/api/manage/backups') { lists++; return reply({ ok: true, backups: [] }); }
+        assert.equal(url, '/api/manage/backups/' + operation);
+        return new Promise(resolve => { completeMutation = resolve; });
+      }));
+      await ui.settle();
+      let pending;
+      if (operation === 'create') pending = ui.fire('createBackupBtn', 'click');
+      else {
+        ui.element('backupFile').files = [file('saved.zip', 'application/zip')];
+        pending = ui.fire('backupUploadForm', 'submit');
+      }
+      await ui.fire('logoutLink', 'click');
+      completeMutation(reply({ ok: true, name: 'private.zip', images: 1, restartRequired: true, message: 'Private restore details.' }));
+      await pending;
+      assert.equal(ui.element('managerView').style.display, 'none');
+      assert.equal(ui.element('backupMsg').className, 'msg');
+      assert.equal(ui.element('countLabel').textContent, '');
+      assert.equal(lists, 1, 'stale responses must not request a fresh private listing');
+    });
+  }
+});
+
+test('backup panel is foldable and image selection controls sit directly below it', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../public/manage.html'), 'utf8');
+  const backupStart = html.indexOf('<details id="backupPanel" class="card backup-panel" aria-labelledby="backupTitle" open>');
+  const summary = html.indexOf('<summary class="backup-summary">', backupStart);
+  const create = html.indexOf('id="createBackupBtn"', backupStart);
+  const backupEnd = html.indexOf('</details>', backupStart);
+  const selectionToolbar = html.indexOf('<div class="toolbar selection-toolbar">', backupEnd);
+  const selectAll = html.indexOf('id="selectAllBtn"', selectionToolbar);
+  const deleteSelected = html.indexOf('id="deleteSelectedBtn"', selectionToolbar);
+  const grid = html.indexOf('id="grid"', deleteSelected);
+
+  assert.ok(backupStart >= 0, 'backup content uses an initially open native disclosure');
+  assert.ok(summary > backupStart && create > summary && create < backupEnd, 'backup actions remain inside the foldable panel');
+  assert.ok(selectionToolbar > backupEnd, 'image selection actions follow the backup panel');
+  assert.ok(selectAll > selectionToolbar && deleteSelected > selectAll && grid > deleteSelected, 'selection controls sit immediately before the image gallery');
+});
 
 test('manager deletes a selection above 500 in sequential bounded batches and refreshes the gallery', async () => {
   let remaining = Array.from({ length: 1001 }, (_, index) => image(index + 1));
@@ -324,6 +571,21 @@ test('manager stops bulk deletion and clears private gallery state when a later 
   assert.equal(ui.element('deleteSelectedBtn').disabled, true);
   await ui.fire('selectAllBtn', 'click');
   assert.equal(ui.element('grid').children.length, 0, 'selection cannot resurrect logged-out image metadata');
+});
+
+test('manager warns if sign-out could not be confirmed', async () => {
+  const ui = page('manage.js', url => {
+    if (url === '/api/manage/status') return reply({ ok: true, authenticated: true });
+    if (url === '/api/manage/images') return listReply([image(1)]);
+    if (url === '/api/manage/backups') return reply({ ok: true, backups: [] });
+    if (url === '/api/manage/logout') return reply({ ok: false }, 503);
+    throw new Error(`Unexpected request: ${url}`);
+  });
+  await ui.settle();
+  await ui.fire('logoutLink', 'click');
+  assert.match(ui.element('loginMsg').textContent, /Sign-out was not confirmed/);
+  assert.equal(ui.element('grid').children.length, 0);
+  assert.equal(ui.element('loginSubmit').disabled, false);
 });
 
 test('manager ignores a listing response arriving while logout is pending', async () => {

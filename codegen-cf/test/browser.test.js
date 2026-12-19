@@ -100,6 +100,7 @@ test('UI disables generation during an in-flight request and never displays an e
   assert.equal(ui.element('uploadResult').hidden, true);
   assert.equal(ui.element('uploadCode').value, '');
   assert.match(ui.element('uploadStatus').textContent, /expired/);
+  assert.equal(ui.element('uploadGenerate').textContent, 'Generate upload code');
 });
 
 test('Leaving the page aborts generation and a late response cannot redisplay the code', async () => {

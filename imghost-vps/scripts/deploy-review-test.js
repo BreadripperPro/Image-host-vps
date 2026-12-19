@@ -50,6 +50,73 @@ test('valid deployment settings retain their limits, ports and expiry behavior',
   assert.equal(config.managementTokenTtlMinutes, 20);
   assert.equal(config.uploadTokenTtlHours, null);
   assert.equal(config.codeGenerator.enabled, true);
+  assert.equal(config.backup.enabled, true);
+  assert.equal(config.backup.retentionCount, 10);
+  assert.equal(config.backup.dailyAt, '03:00');
+  assert.equal(config.backup.maxUploadSizeMb, 1024);
+  assert.equal(config.backup.maxRestoreEntrySizeMb, 2048);
+  assert.equal(config.backup.maxRestoreTotalSizeMb, 4096);
+  assert.equal(config.backup.maxRestoreEntrySizeBytes, 2048 * 1024 * 1024);
+  assert.equal(config.backup.maxRestoreTotalSizeBytes, 4096 * 1024 * 1024);
+  assert.deepEqual({ ...config.rateLimits }, {
+    windowMinutes: 15,
+    uploadRequestsPerWindow: 60,
+    managementLoginRequestsPerWindow: 10
+  });
+  assert.equal(config.backup.directory, path.resolve(__dirname, '..', 'backups'));
+});
+
+test('rate limits and restore expansion limits accept overrides and reject unsafe values', () => {
+  const configured = loadConfig(savedConfig({
+    rateLimits: { windowMinutes: 30, uploadRequestsPerWindow: 120, managementLoginRequestsPerWindow: 5 },
+    backup: { maxRestoreEntrySizeMb: 512, maxRestoreTotalSizeMb: 1536 }
+  }));
+  assert.deepEqual({ ...configured.rateLimits }, {
+    windowMinutes: 30,
+    uploadRequestsPerWindow: 120,
+    managementLoginRequestsPerWindow: 5
+  });
+  assert.equal(configured.backup.maxRestoreEntrySizeBytes, 512 * 1024 * 1024);
+  assert.equal(configured.backup.maxRestoreTotalSizeBytes, 1536 * 1024 * 1024);
+
+  for (const [name, backup] of [
+    ['restore entry zero', { maxRestoreEntrySizeMb: 0 }],
+    ['restore entry upper bound', { maxRestoreEntrySizeMb: 102401 }],
+    ['restore total zero', { maxRestoreTotalSizeMb: 0 }],
+    ['restore total upper bound', { maxRestoreTotalSizeMb: 204801 }]
+  ]) {
+    assert.throws(() => loadConfig(savedConfig({ backup })), /backup\.maxRestore/i, name);
+  }
+  for (const [name, rateLimits] of [
+    ['not object', []],
+    ['window zero', { windowMinutes: 0 }],
+    ['window too large', { windowMinutes: 1441 }],
+    ['upload zero', { uploadRequestsPerWindow: 0 }],
+    ['upload not integer', { uploadRequestsPerWindow: 1.5 }],
+    ['login too large', { managementLoginRequestsPerWindow: 1000001 }]
+  ]) {
+    assert.throws(() => loadConfig(savedConfig({ rateLimits })), /rateLimits/i, name);
+  }
+});
+
+test('backup configuration rejects unsafe paths and invalid retention or schedule values', () => {
+  for (const [name, backup] of [
+    ['retention', { retentionCount: 0 }],
+    ['schedule', { dailyAt: '25:00' }],
+    ['uploads overlap', { directory: 'uploads' }],
+    ['public overlap', { directory: 'public/backups' }],
+    ['upload size', { maxUploadSizeMb: 0 }],
+    ['upload size upper bound', { maxUploadSizeMb: 10241 }]
+  ]) {
+    assert.throws(() => loadConfig(savedConfig({ backup })), /backup/i, name);
+  }
+});
+
+test('uploads stay separate from public assets, managed code and updater backups', () => {
+  for (const uploadsDir of ['.', 'public/images', 'src/images', 'node_modules', '../imagehost-backups/images', '  ', 42]) {
+    assert.throws(() => loadConfig(savedConfig({ uploadsDir })), /uploadsDir/);
+  }
+  assert.equal(loadConfig(savedConfig({ uploadsDir: 'private/media' })).uploadsDir, path.resolve(__dirname, '../private/media'));
 });
 
 test('unsafe numeric configuration fails before creating unlimited uploads or broken token expiry', () => {
@@ -156,6 +223,9 @@ async function bootstrap() {
   const handlers = new Map();
   const exits = [];
   const errors = [];
+  const scheduled = [];
+  const consoleOptions = [];
+  const createDataBackup = async () => {};
   const config = { database: {}, uploadsDir: 'virtual-uploads', port: 3000, host: '127.0.0.1', domain: 'https://images.example.com' };
   const logger = { paint: (color, text) => text, info() {}, error: (...args) => errors.push(args) };
   const server = { on() {}, close(callback) { callback(); } };
@@ -164,8 +234,9 @@ async function bootstrap() {
     './src/logger': logger,
     './src/db': { connect: async () => {}, initializeSchema: async () => {}, close: async () => {} },
     './src/session': { loadOrCreateSecret: () => 'test-only-session-secret' },
-    './src/server': { createApp: () => ({ listen: () => server }) },
-    './src/console': { createConsoleHandler: () => ({ attach() {} }) }
+    './src/server': { createApp: () => ({ locals: { createDataBackup }, listen: () => server }) },
+    './src/console': { createConsoleHandler: (...args) => { consoleOptions.push(args); return { attach() {} }; } },
+    './src/backup': { scheduleDaily: (...args) => scheduled.push(args) }
   };
   const source = fs.readFileSync(path.join(__dirname, '../index.js'), 'utf8');
   await vm.runInNewContext(source, {
@@ -177,7 +248,7 @@ async function bootstrap() {
       return dependencies[name];
     }
   }, { filename: 'index.js' });
-  return { handlers, exits, errors };
+  return { handlers, exits, errors, scheduled, consoleOptions, createDataBackup };
 }
 
 test('fatal uncaught exceptions and unhandled rejections allow systemd to restart the application', async () => {
@@ -189,4 +260,24 @@ test('fatal uncaught exceptions and unhandled rejections allow systemd to restar
     assert.deepEqual(app.exits, [1], `${event} must not leave the broken service running`);
     assert.ok(app.errors.some((entry) => entry.includes('simulated fatal application failure')));
   }
+});
+
+test('startup coordinates scheduled and foreground console backups through the service snapshot coordinator', async () => {
+  const app = await bootstrap();
+  assert.deepEqual(app.exits, []);
+  assert.equal(app.scheduled.length, 1);
+  assert.equal(app.scheduled[0][2], app.createDataBackup);
+  assert.equal(app.consoleOptions.length, 1);
+  assert.equal(app.consoleOptions[0][1], app.createDataBackup);
+});
+
+test('foreground console backup uses its injected snapshot coordinator', async (t) => {
+  const { createConsoleHandler } = require('../src/console');
+  t.mock.method(require('../src/logger'), 'plain', () => {});
+  let calls = 0;
+  await createConsoleHandler({}, async () => {
+    calls++;
+    return { file: '/private/coordinated-backup.zip', images: 1 };
+  }).dispatch('backup');
+  assert.equal(calls, 1);
 });

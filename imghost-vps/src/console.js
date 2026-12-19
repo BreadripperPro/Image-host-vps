@@ -4,8 +4,9 @@ const readline = require('readline');
 const store = require('./store');
 const logger = require('./logger');
 const { formatBytes } = require('./images');
+const { createBackup } = require('./backup');
 
-function createConsoleHandler(config) {
+function createConsoleHandler(config, createDataBackup = () => createBackup(config)) {
   const out = logger.paint.bind(logger);
   const bold = (t) => out('cyan', t);
   const ok = (t) => out('green', t);
@@ -16,6 +17,7 @@ function createConsoleHandler(config) {
     logger.plain(bold('Image host console'));
     logger.plain(bold('  code') + '              Generate a new upload code');
     logger.plain(bold('  manage') + '            Generate a temporary management code');
+    logger.plain(bold('  backup') + '            Create a backup ZIP now');
     logger.plain(bold('  status') + '            Show images, storage and token state');
     logger.plain(bold('  revoke upload') + '    Revoke the active upload code');
     logger.plain(bold('  revoke manage') + '    Revoke the active management code');
@@ -45,6 +47,12 @@ function createConsoleHandler(config) {
     logger.plain(logger.paint('gray', `Expires in ${config.managementTokenTtlMinutes} minutes.`));
     logger.plain(logger.paint('gray', 'Any previously issued management code has been invalidated.'));
     logger.plain('');
+  }
+
+  async function cmdBackup() {
+    const result = await createDataBackup();
+    logger.plain(ok('Backup created: ') + result.file);
+    logger.plain(logger.paint('gray', `Included ${result.images} image file(s) and the SQL database dump.`));
   }
 
   async function cmdStatus() {
@@ -106,6 +114,8 @@ function createConsoleHandler(config) {
         case 'manage':
         case 'management':
           return await cmdManage();
+        case 'backup':
+          return await cmdBackup();
         case 'status':
         case 'stats':
           return await cmdStatus();

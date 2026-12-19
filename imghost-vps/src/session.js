@@ -58,13 +58,21 @@ function verify(token, secret) {
   }
 }
 
-function create(secret, { tokenId, ttlSeconds }) {
+// A restore can reuse a numeric token ID. Bind the session to the actual
+// issuance without placing the database's code verifier in a readable cookie.
+function tokenBinding(secret, tokenHash) {
+  return crypto.createHmac('sha256', secret).update('management-token:' + tokenHash).digest('base64url');
+}
+
+function create(secret, { tokenId, tokenHash, ttlSeconds }) {
+  if (typeof tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(tokenHash)) throw new Error('Missing management token hash.');
   const lifetimeSeconds = Number.isFinite(ttlSeconds) && ttlSeconds > 0
     ? ttlSeconds
     : SESSION_TTL_MINUTES * 60;
   return sign(
     {
       tid: tokenId,
+      binding: tokenBinding(secret, tokenHash),
       iat: Date.now(),
       exp: Date.now() + lifetimeSeconds * 1000
     },
@@ -105,4 +113,4 @@ function readCookie(req) {
   return null;
 }
 
-module.exports = { loadOrCreateSecret, create, verify, setCookie, clearCookie, readCookie, COOKIE_NAME, SESSION_TTL_MINUTES };
+module.exports = { loadOrCreateSecret, create, verify, tokenBinding, setCookie, clearCookie, readCookie, COOKIE_NAME, SESSION_TTL_MINUTES };

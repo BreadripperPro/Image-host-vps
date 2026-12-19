@@ -1,5 +1,5 @@
 [Unit]
-Description=Personal Image Host
+Description=Image Host
 After=network.target mariadb.service
 Wants=mariadb.service
 
@@ -19,7 +19,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/opt/imagehost/uploads /opt/imagehost/.session-secret
+ReadWritePaths=/opt/imagehost/uploads /opt/imagehost/backups /opt/imagehost/.session-secret /opt/imagehost/config.json
 
 [Install]
 WantedBy=multi-user.target

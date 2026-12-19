@@ -12,7 +12,7 @@ function deploymentOptions(domain, port = 3000, httpPort = 80, httpsPort = 443) 
   // Restrict template substitutions to DNS names / IPv4 and integer ports.
   if (!['https:', 'http:'].includes(url.protocol) || !/^[a-z0-9][a-z0-9.-]*$/i.test(url.hostname) ||
       url.username || url.password || url.port || url.pathname !== '/' || url.search || url.hash) {
-    throw new Error('Use an HTTP(S) domain without a path or port, e.g. https://images.example.com');
+    throw new Error('Use an HTTP(S) domain without a path or port, e.g. https://images.your-domain.com');
   }
   const appPort = resolvePort(port).port;
   const http = resolvePort(httpPort).port;
@@ -21,8 +21,9 @@ function deploymentOptions(domain, port = 3000, httpPort = 80, httpsPort = 443) 
   return { domain: url.origin, hostname: url.hostname, port: appPort, httpPort: http, httpsPort: https };
 }
 
-function renderNginx(template, options, maxFileSizeMb, tls = null) {
+function renderNginx(template, options, maxFileSizeMb, tls = null, backupUploadSizeMb = maxFileSizeMb) {
   if (!Number.isFinite(Number(maxFileSizeMb)) || Number(maxFileSizeMb) <= 0) throw new Error('maxFileSizeMb must be a positive number.');
+  if (!Number.isFinite(Number(backupUploadSizeMb)) || Number(backupUploadSizeMb) <= 0) throw new Error('backupUploadSizeMb must be a positive number.');
   let tlsListen = '# HTTPS is enabled when certificate paths are configured.';
   if (tls) {
     for (const file of [tls.certificate, tls.key]) {
@@ -34,6 +35,7 @@ function renderNginx(template, options, maxFileSizeMb, tls = null) {
     .replaceAll('APP_PORT', String(options.port))
     .replaceAll('HTTP_PORT', String(options.httpPort))
     .replaceAll('TLS_LISTEN', tlsListen)
+    .replaceAll('BACKUP_BODY_LIMIT', String(Math.ceil(backupUploadSizeMb) + 1))
     .replaceAll('BODY_LIMIT', String(Math.ceil(maxFileSizeMb) + 1));
 }
 
@@ -61,11 +63,14 @@ GRANT ALL PRIVILEGES ON imagehost.* TO 'imagehost'@'localhost';
   });
   fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o640 });
   ensureUploadsDir(path.join(root, 'uploads'));
-  // Root owns program code; the service can write only uploads and its secret.
+  const backupDir = path.resolve(root, config.backup?.directory || 'backups');
+  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  // Root owns program code; the service may also update the existing config
+  // file during an authenticated restore, without writing the app directory.
   execFileSync('chown', ['-R', 'root:imagehost', root]);
   execFileSync('chmod', ['-R', 'g+rX,go-w', root]);
   fs.chmodSync(root, 0o750);
-  fs.chmodSync(path.join(root, 'config.json'), 0o640);
+  fs.chmodSync(path.join(root, 'config.json'), 0o660);
   if (!fs.existsSync(path.join(root, '.session-secret'))) {
     fs.writeFileSync(path.join(root, '.session-secret'), crypto.randomBytes(48).toString('hex'), { mode: 0o600, flag: 'wx' });
   }
@@ -73,8 +78,10 @@ GRANT ALL PRIVILEGES ON imagehost.* TO 'imagehost'@'localhost';
   fs.chmodSync(path.join(root, '.session-secret'), 0o600);
   execFileSync('chown', ['-R', 'imagehost:imagehost', path.join(root, 'uploads')]);
   fs.chmodSync(path.join(root, 'uploads'), 0o700);
+  execFileSync('chown', ['-R', 'imagehost:imagehost', backupDir]);
+  fs.chmodSync(backupDir, 0o700);
 
-  fs.writeFileSync('/etc/nginx/sites-available/imagehost', renderNginx(fs.readFileSync(path.join(root, 'deploy/nginx.conf'), 'utf8'), options, config.maxFileSizeMb), { flag: 'wx', mode: 0o644 });
+  fs.writeFileSync('/etc/nginx/sites-available/imagehost', renderNginx(fs.readFileSync(path.join(root, 'deploy/nginx.conf'), 'utf8'), options, config.maxFileSizeMb, null, config.backup?.maxUploadSizeMb || 1024), { flag: 'wx', mode: 0o644 });
   fs.writeFileSync('/etc/phpmyadmin/conf.d/imagehost.php', `<?php
 // Local MariaDB only. The Nginx management-session gate is an additional layer.
 $cfg['blowfish_secret'] = '${crypto.randomBytes(16).toString('hex')}';

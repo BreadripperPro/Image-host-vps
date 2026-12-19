@@ -1,22 +1,23 @@
 {
-  "name": "personal-image-host",
+  "name": "imagehost-vps",
   "version": "1.0.0",
   "private": true,
-  "description": "Personal image hosting service for a VPS with local MariaDB",
+  "description": "Image hosting service for a VPS with local MariaDB",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "check": "node scripts/check.js",
-    "test": "node scripts/selftest.js && node scripts/codegen-test.js && node --test scripts/issuance-test.js scripts/update-test.js scripts/core-review-test.js scripts/deploy-review-test.js scripts/server-review-test.js scripts/browser-review-test.js",
+    "test": "node scripts/selftest.js && node scripts/codegen-test.js && node --test scripts/issuance-test.js scripts/update-test.js scripts/core-review-test.js scripts/deploy-review-test.js scripts/backup-review-test.js scripts/backup-integration-test.js scripts/db-restore-test.js scripts/server-review-test.js scripts/browser-review-test.js",
     "admin": "node scripts/admin.js",
+    "backup": "node scripts/backup.js",
     "check-storage": "node scripts/check-storage.js"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.19.0"
   },
   "dependencies": {
-    "express": "^4.19.2",
+    "express": "^5.3.0",
     "multer": "^2.5.0",
-    "mysql2": "^3.11.0"
+    "mysql2": "^3.27.0"
   }
 }

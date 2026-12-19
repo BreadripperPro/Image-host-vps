@@ -1,164 +1,305 @@
-# Private code generator — Cloudflare Worker
+# Private code generator
 
-A private web page for generating one-use image-upload and management codes.
-Cloudflare Access signs you in; the VPS creates the codes and stores their hashes.
-The Worker has no database, SSH or filesystem credentials.
+This Cloudflare Worker serves **https://codes.example.com**. After signing in
+through Cloudflare Access, use it to generate one-time upload or management
+codes for the image host.
 
-Deploy through **GitHub's website and the Cloudflare dashboard**. No local
-Node.js, Wrangler login or deployment commands are needed for this route.
+The VPS creates the existing `XXXX-XXXX` codes and stores only their hashes in
+MariaDB. The Worker calls the VPS API using a shared secret. It has no database
+credentials, filesystem access, or SSH access. Codes are API-generated; this
+does not use time-based authenticator codes.
 
-## 1. Prepare the VPS and domains
+Deploy and update the Worker using GitHub's website and the Cloudflare
+dashboard. You do not need to install Node.js locally or run Wrangler commands.
 
-Follow the [VPS installation guide](../imghost-vps/README.md) first. This guide uses:
+## Set up the Worker
 
-| Purpose | Example |
-| --- | --- |
-| Public image host | `https://images.example.com` |
-| Private generator | `https://codes.example.com` |
-| Worker name | `imagehost-codegen` |
-| VPS listeners | Nginx `80`/`443`, Node `127.0.0.1:3000`, MariaDB `127.0.0.1:3306` |
+Complete these steps in order. The VPS API must be deployed before the Worker
+can generate codes.
 
-Replace both example domains with domains you control. Use Cloudflare proxied
-DNS for the image host and **Full (strict)** SSL/TLS with a valid origin
-certificate. Keep Node and MariaDB on loopback; the Worker calls only public
-HTTPS on port `443`. If your VPS needs a nonstandard HTTPS port, set a scoped
-Cloudflare **Origin Rule** for the image hostname. Keep that port out of the
-Worker's public URLs and leave the generator hostname outside that rule.
+### 1. Enable code generation on the VPS
 
-Generate a new shared secret over SSH on the VPS:
+Deploy the updated `imghost-vps` application first. Keep your current
+`config.json`, uploads, and session secret. Over root SSH, create a shared
+credential:
 
 ```bash
 openssl rand -hex 32
 ```
 
-Keep the output private. Add or update this object in `/opt/imagehost/config.json`,
-preserving all other configuration, and restart with `systemctl restart imagehost`:
+Keep the output private. Add this object to `/opt/imagehost/config.json`, using
+the generated value for `sharedSecret` and preserving the rest of the file:
 
 ```json
 "codeGenerator": {
   "enabled": true,
   "url": "https://codes.example.com",
-  "sharedSecret": "PASTE_NEW_RANDOM_HEX_SECRET_HERE"
+  "sharedSecret": "PASTE_THE_GENERATED_HEX_SECRET_HERE"
 }
 ```
 
-The same secret will be a Worker **runtime secret** in step 4. Never commit it,
-your VPS `config.json`, database password, session secret or uploads to GitHub.
-Keep `/api/admin/codes` on the image hostname free of interactive Access login
-and redirects: this endpoint uses its own machine credential. Keep Access on
-the generator hostname instead. The public upload/image URLs stay public.
+Then restart the service:
 
-## 2. Upload and configure the Worker in GitHub
+```bash
+systemctl restart imagehost
+```
 
-Create a GitHub repository and use **Add file → Upload files**. A public repository
-can contain this sanitized source; keep private settings out of either public
-or private repositories. Upload only:
+Startup creates the `code_requests` table, which prevents duplicate requests.
+Existing images, files, expiry settings, and SSH code commands remain in use.
+No extra VPS port is needed. Keep Node on loopback behind your existing Nginx,
+HTTPS, and Cloudflare origin-port setup.
+
+Use Cloudflare **Full (strict)** and route `images.example.com` to an HTTPS origin port
+such as `23005`. The Worker sends its credential and receives codes through
+that origin connection, so do not use Flexible/HTTP origin routing for this
+API.
+
+The Worker calls `https://images.example.com/api/admin/codes` on public HTTPS port 443.
+Your existing Cloudflare Origin Rule should select the VPS origin port. Keep
+that port override in the rule; do not add `:23005` to the public hostname in
+the Worker. Nginx forwards the request to Node's private port, such as `3000`.
+
+The API is protected by the shared secret, including when the VPS is reached
+directly. Do not put it behind an interactive Access login: the Worker uses its
+machine credential, not your browser's Access cookie. Keep public upload and
+image URLs outside Access.
+
+### 2. Upload the Worker project to GitHub
+
+On GitHub, create a **private repository**, such as `imagehost-codegen`.
+Use **Add file → Upload files** to upload these items from `codegen-cf`, then
+commit them to the production branch, usually `main`:
 
 - `src/` and `test/`
-- `package.json`, `package-lock.json`, `wrangler.jsonc`, `.gitignore`, `README.md`
+- `package.json` and `package-lock.json`
+- `wrangler.jsonc`, `.gitignore`, and `README.md`
 
-Do not upload `node_modules/`, `.npm/`, `.wrangler/`, `.env*`, `.dev.vars*`,
-logs, VPS configuration or other runtime files. Browser uploads do not enforce
-`.gitignore`; select the intended files yourself.
+Uploading only those items puts the Worker project at the repository root. If
+you keep both projects in one repository, leave these files under `codegen-cf/`
+and select that folder as the Worker root in the next step.
 
-In GitHub's web editor, edit `wrangler.jsonc` before committing:
+Do not upload `node_modules/`, `.npm/`, `.wrangler/`, `.dev.vars*`, `.env*`,
+the VPS `config.json`, `.session-secret`, uploaded images, or credentials.
+GitHub's browser upload does not apply `.gitignore` automatically, so select
+only the listed project files.
 
-| Setting | What to enter |
-| --- | --- |
-| `name` | `imagehost-codegen`, or your chosen Worker name |
-| `routes[0].pattern` | Your generator hostname, for example `codes.example.com` |
-| `vars.PUBLIC_ORIGIN` | `https://codes.example.com` using that same hostname |
-| `vars.IMAGEHOST_ORIGIN` | `https://images.example.com` using your image hostname |
-| `vars.ALLOWED_EMAILS` | Optional comma-separated exact emails; empty lets Access decide |
+The supplied `wrangler.jsonc` sets the Worker name to
+`imagehost-codegen`, attaches `codes.example.com`, and disables
+`workers.dev` and version-preview URLs. `ALLOWED_EMAILS` is empty by default, so
+the Cloudflare Access policy controls who can use the Worker. To add another
+restriction, set `vars.ALLOWED_EMAILS` to comma-separated exact email addresses
+in `wrangler.jsonc`. This setting is not secret. Never put
+`CODEGEN_SHARED_SECRET` in the repository.
 
-Use two distinct canonical HTTPS origins with no trailing slash, credentials,
-port, path, query or fragment. Invalid or missing settings fail closed. The UI
-links and API destination are derived from these settings. Keep `workers_dev`
-and `preview_urls` set to `false`. Do not add `CODEGEN_SHARED_SECRET` to this file.
+### 3. Connect GitHub and deploy from Cloudflare
 
-## 3. Connect the repository in Cloudflare
+In the Cloudflare account that contains the `images.example.com` zone, go to
+**Workers & Pages → Create application → Connect GitHub**. Authorize the private
+repository and choose a **Worker** deployment. If the Worker already exists,
+connect its repository under **Settings → Builds** instead of creating another
+Worker.
 
-In **Workers & Pages**, create a Worker from the GitHub repository. For an existing
-Worker, connect the repository under **Settings → Builds**. Authorize only the
-repository you intend to deploy and use these settings:
+Use these build settings:
 
 | Setting | Value |
 | --- | --- |
-| Worker name | Match `name` in `wrangler.jsonc` |
+| Worker name | `imagehost-codegen` (must match `wrangler.jsonc`) |
 | Production branch | Your release branch, usually `main` |
-| Root directory | Repository root if you uploaded Worker contents only; `codegen-cf` if both project folders are in the repository |
+| Root directory | Repository root for a Worker-only repository; `codegen-cf` if both projects are in the repository |
 | Build command | `npm run check && npm test` |
 | Deploy command | `npm run deploy` |
 
-Use Node.js `22` or newer for builds; set the build variable `NODE_VERSION=22`
-if needed. Keep development dependencies enabled, since Wrangler is one of them.
-Do not set `NODE_ENV=production`. Save and deploy, then check the deployment result.
-Turn off non-production/preview branch builds if enabled.
+Use Node.js **22.19.0 or newer**, with the latest security patches for your
+supported LTS release. If needed, set the build variable `NODE_VERSION` to `24`.
+Keep development dependencies enabled because Wrangler is required by the deploy
+command. Do not set `NODE_ENV=production` for this build.
 
-## 4. Add the runtime secret and Access protection
+Save and deploy. Cloudflare runs the commands and installs dependencies. In
+**Settings → Builds**, disable non-production or preview branch builds. This is
+separate from the preview URL setting in `wrangler.jsonc`; this Worker only
+needs production builds.
 
-Open your Worker's **Settings → Variables and Secrets**. Add:
+### 4. Add the runtime secret and verify the domain
+
+In **Workers & Pages → imagehost-codegen → Settings → Variables and
+Secrets**, add:
 
 | Field | Value |
 | --- | --- |
 | Type | **Secret** |
 | Name | `CODEGEN_SHARED_SECRET` |
-| Value | Exactly the hex secret in VPS `codeGenerator.sharedSecret` |
+| Value | The exact hex value used for `codeGenerator.sharedSecret` on the VPS |
 
-Save/deploy when prompted. This belongs in runtime settings, not **Settings →
-Builds**: a build-only secret is unavailable during code generation.
+Save and deploy the setting if prompted. This must be a **runtime secret**;
+build variables and build secrets are not available to the running Worker.
 
-Check **Domains & Routes** for your generator custom domain. Resolve a DNS
-conflict only for that hostname if Cloudflare reports one. Cloudflare serves its
-HTTPS; no extra VPS listener or certificate is needed for the Worker domain.
-Confirm `workers.dev` and version-preview URLs remain disabled.
+Under **Settings → Domains & Routes**, verify that the deployment attached
+`codes.example.com`. If a DNS conflict appears, resolve the conflict for that
+hostname and retry. Keep VPS origin-port rules scoped to `images.example.com`, not the
+Worker hostname. Confirm that `workers.dev` and preview URLs are disabled.
 
-Enable automatic **Cloudflare Access** protection for this Worker with **All
-traffic** and your intended human sign-in policy. Ensure every route on the
-generator hostname is covered, including assets and `/api/codes`. Do not use
-Everyone or Bypass. The Worker requires trusted `ctx.access.getIdentity()` with
-an email on every route, and refuses forged `Cf-Access-*` headers. If you use a
-hostname-based Access application, also ensure the Worker receives that trusted
-platform identity; a login page alone does not replace the runtime check.
+Cloudflare provides HTTPS for `codes.example.com`; it needs no additional VPS
+port, listener, or certificate. The Worker reaches the VPS through its existing
+Full (strict) HTTPS setup.
 
-## 5. Test and use
+### 5. Protect the Worker with Access and test it
 
-Open your actual generator URL, sign in, and test both Generate and Copy buttons.
-Use each resulting code on its corresponding image-host page. In an incognito
-window, confirm Access requires sign-in before the generator is shown. The
-preview hostname and plain `wrangler dev` cannot bypass this protection.
+Enable Cloudflare Access for `imagehost-codegen` with **All traffic** and
+your intended account or email policy. If Access is already enabled
+automatically, verify that it covers the whole `codes.example.com` hostname and
+every path, including `/api/codes`.
 
-- Upload codes permit one upload and follow `uploadTokenTtlHours` on the VPS.
-- Management codes permit one login and follow `managementTokenTtlMinutes`.
-- A new code replaces the prior code of its type. A new management code also
-  signs out the previous management session.
-- **Retry request** reuses the same request ID after an interruption. If the
-  first request already issued a code, the VPS refuses the duplicate; generate
-  a new code. No plaintext codes are stored for redisplay.
-- Codes are not cached or saved in local storage. Your clipboard still contains
-  a copied code; treat it as private. Respect any rate-limit waiting period.
+Do not use an Everyone/Bypass policy. Every Worker route requires an
+authenticated human identity from Cloudflare's `ctx.access.getIdentity()`.
+Missing identity or email fails closed with HTTP 403; caller-supplied
+`Cf-Access-*` headers cannot substitute for platform identity. No custom
+password flow or separate TEAM_DOMAIN/AUD setup is needed.
 
-## 6. Updates and recovery
+Open **https://codes.example.com**, sign in through Access, and test both code
+buttons and Copy. Confirm each code works on its matching image-host page. In
+an incognito window, confirm Access requires sign-in before the generator is
+shown. When enabled on the VPS, the upload and management pages link to this
+generator.
 
-Commit changed source files to the connected production branch through GitHub;
-Cloudflare runs the checks and deploys. Wait for success and test the real URL.
-Keep your Worker name, origins, runtime secret and Access settings consistent.
-Update the VPS separately using its [update guide](../imghost-vps/README.md#6-update-an-existing-vps).
+Use the real custom domain for testing. The dashboard preview hostname is not
+supported; the Worker accepts only `codes.example.com`.
 
-| Symptom | Check |
-| --- | --- |
-| Generator HTTP `403` | Access identity, optional email allowlist, configured public origin |
-| Generator HTTP `503` before the page loads | Both origin settings and a runtime secret of 64–128 hex characters |
-| API redirected or blocked | Access/WAF and redirects on `images.example.com/api/admin/codes`; the API must respond directly |
-| VPS rejected HTTP origin connection | Full (strict), HTTPS Nginx routing and VPS `trustProxy` |
-| VPS rejected generator credential | Match the runtime secret to `codeGenerator.sharedSecret`, then restart the VPS app |
-| Image host cannot be reached | DNS, firewall, scoped Origin Rules, Nginx and `journalctl -u imagehost` |
+## Use the generator
 
-The Worker never follows an upstream redirect or exposes the VPS response body.
-Tests use mock identities and origin responses; they do not validate your live
-Access policy, TLS or routing. For local source checks, use `npm ci`, `npm run
-check`, then `npm test` with Node.js 22+. No real credentials are required.
+- Upload codes work for one upload and follow the VPS `uploadTokenTtlHours`
+  setting.
+- Management codes work for one login and follow `managementTokenTtlMinutes`.
+- A new code replaces the previous code of the same type. A new management
+  code also ends the previous management session.
+- Each action is a POST with a unique request ID and is never automatically
+  retried. **Retry request** reuses the same ID after a connection failure. If
+  the VPS issued a code but its response was lost, the duplicate request is
+  refused; choose **Generate** again for a fresh code. Plaintext codes are not
+  stored for redisplay.
+- Rate-limit messages come from the VPS. Wait before trying again. Avoid
+  generating another management code while using the current manager session.
+- Browser responses are not cached, saved to local storage, or logged by this
+  application. Copying a code puts it on your clipboard; keep it private.
 
-To disable remote generation, set VPS `codeGenerator.enabled` to `false` and
-restart the service. To rotate the shared secret, generate a new one and update
-both private runtime locations. SSH code generation remains available.
+SSH generation remains available:
+
+```bash
+cd /opt/imagehost
+node scripts/admin.js code
+node scripts/admin.js manage
+```
+
+## Update the Worker
+
+For future releases:
+
+1. Edit the connected repository on GitHub.
+2. Replace changed files in the same directory; delete tracked files removed
+   from the release.
+3. Commit to the configured production branch.
+4. In Cloudflare, wait for the Worker's build checks and deployment to succeed.
+5. Refresh `https://codes.example.com` and test code generation.
+
+Commits to the production branch trigger deployment automatically. Keep the
+same Worker name and `wrangler.jsonc`; routine code updates do not require
+re-entering the runtime secret or rebuilding the Access policy. Make changes in
+GitHub so the next deployment uses them.
+
+Update the VPS separately with
+[`imghost-vps/deploy/update.sh`](../imghost-vps/README.md#update-an-existing-vps).
+You only need that SSH update when the `imghost-vps` application changes.
+
+## Troubleshooting
+
+### Access or page errors
+
+- **HTTP 403:** Access did not authenticate the request, the optional email
+  restriction denied it, or the request came from an unexpected origin. Check
+  the Access policy and `ALLOWED_EMAILS`.
+- **HTTP 503 before the page loads:** `CODEGEN_SHARED_SECRET` is missing or
+  malformed. It must contain 64–128 hexadecimal characters.
+- **Preview URL does not work:** use `https://codes.example.com`; preview
+  hostnames are intentionally unsupported.
+- **Sign-in appears on the VPS API:** remove interactive Access protection from
+  `images.example.com/api/admin/codes`. The Worker authenticates there with its shared
+  secret, not a browser cookie.
+
+### Code generation or VPS connection errors
+
+- **The image host cannot be reached:** check the public health endpoint,
+  Cloudflare origin-port rule, Nginx, and `journalctl -u imagehost`. The Worker
+  rejects redirects and sends no credential to a redirected URL. Ensure
+  `/api/admin/codes` reaches Node over HTTPS.
+- **Every request immediately says the image host cannot be reached:** an older
+  Worker release used `redirect: 'error'`, which the Workers runtime rejects
+  before calling the VPS. Update `src/index.js` from GitHub and wait for
+  deployment; the current version uses `redirect: 'manual'` and refuses
+  redirects without following them.
+- **The VPS reports an HTTP origin connection:** keep Node on `127.0.0.1`, set
+  `trustProxy` to `true`, use Cloudflare **Full (strict)**, and point the HTTPS
+  Origin Rule to Nginx's HTTPS port (`23005` in this guide). Browser-facing
+  HTTPS alone does not secure the Cloudflare-to-VPS connection.
+- **The VPS rejects the generator credential:** the app returned `401` with
+  `unauthorized`. Match the Worker's runtime `CODEGEN_SHARED_SECRET` to
+  `codeGenerator.sharedSecret` on the VPS, then restart `imagehost`. Deploy
+  changed Worker secrets when prompted. Neither value is the database password.
+- **The request is blocked:** an upstream `401` or `403` was not a recognized
+  app authentication error. Check Cloudflare Access, WAF, and API routing. Keep
+  Access on `codes.example.com`; the machine-to-machine API on `images.example.com` must
+  not require browser sign-in. Do not disable protection for the whole site.
+- **The API reports a redirect:** check for an Access login or HTTP, HTTPS, or
+  path redirect on `images.example.com/api/admin/codes`. The API must respond directly;
+  the Worker will not forward its credential to a redirect target.
+
+Older Worker versions may report every upstream `401` or `403` as a credential
+rejection, including the app's `https_required` response. To check which layer
+responded without using a secret or issuing a code, run:
+
+```bash
+curl -i --max-time 15 https://images.example.com/api/admin/codes \
+  -H 'Content-Type: application/json' --data '{}'
+```
+
+`403` with `"error":"https_required"` indicates HTTP origin routing. `401`
+with `"error":"unauthorized"` is expected for this credential-free probe and
+confirms the request reached the app's authentication gate. HTML, an Access
+login, or a redirect means another layer responded. Update the Worker source
+and tests to get the more specific diagnostics.
+
+These read-only checks do not issue or consume a code:
+
+```bash
+curl -i --max-time 15 https://images.example.com/api/health
+curl -i --max-time 15 https://images.example.com/api/admin/codes
+```
+
+Expect `200` with `{"ok":true}` from health and `405` with `Allow: POST` from
+the second URL. A `301` or `302` needs investigation; a Cloudflare `52x`
+indicates an origin connection or TLS problem. Keep the Origin Rule pointed at
+Nginx's HTTPS port. During a database import, missing app authentication tables
+make code generation unavailable; the Worker does not recreate tables during
+requests.
+
+## Disable or rotate the VPS credential
+
+To disable remote generation, set `codeGenerator.enabled` to `false` in the VPS
+configuration and restart `imagehost`. To rotate the credential, generate a
+new value and update both the VPS setting and the Worker's runtime Secret. SSH
+generation continues to work when remote generation is disabled.
+
+## Verification limits and references
+
+Tests mock Cloudflare's trusted Access context and the origin response. They do
+not deploy to Cloudflare, access your database, or verify your live Access
+policy or port rules. Complete the browser checks above after deployment.
+
+Official references: [dashboard Git deployment](https://developers.cloudflare.com/workers/get-started/dashboard/),
+[Workers Builds configuration](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/),
+[build environment](https://developers.cloudflare.com/workers/ci-cd/builds/build-image/),
+[branch builds](https://developers.cloudflare.com/workers/ci-cd/builds/build-branches/),
+[Workers Request options and redirects](https://developers.cloudflare.com/workers/runtime-apis/request/),
+[Worker custom-port behavior](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#allow-specifying-a-custom-port-when-making-a-subrequest-with-the-fetch-api),
+[Worker Access protection and authenticated identity](https://developers.cloudflare.com/workers/configuration/cloudflare-access/),
+[Full (strict) origin encryption](https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/full-strict/),
+[Worker Secrets](https://developers.cloudflare.com/workers/configuration/secrets/), and
+[custom domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/).

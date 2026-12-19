@@ -92,6 +92,7 @@ function createPoolFixture() {
               locks.set(type, { owner: connection, waiters: [] });
             }
             events.push({ id, action: 'lock-acquired', type });
+            if (flags.failLockResponse) throw new Error('Simulated lost lock response');
             return [[{ acquired: 1 }], []];
           }
           if (sql.startsWith('SELECT RELEASE_LOCK(')) {
@@ -362,6 +363,19 @@ test('code issuance transactions and request replay protection', async (t) => {
       await assert.rejects(db.withTokenTransaction('upload', async () => { invoked = true; }), (err) => err.status === 503);
       assert.equal(invoked, false);
       assert.deepEqual(f.events.map((event) => event.action), ['execute', 'release']);
+    });
+
+    await t.test('an uncertain lock acquisition destroys the connection and releases its named lock', async () => {
+      const f = await fresh();
+      f.flags.failLockResponse = true;
+      let invoked = false;
+      await assert.rejects(db.withTokenTransaction('upload', async () => { invoked = true; }), /lost lock response/);
+      assert.equal(invoked, false);
+      assert.equal(f.events.at(-1).action, 'destroy');
+      assert.ok(!f.events.some((event) => event.action === 'release'));
+      f.flags.failLockResponse = false;
+      await store.issueToken('upload', 0);
+      assert.equal(f.state.tokens.length, 1, 'subsequent issuance is not blocked by an orphaned lock');
     });
 
     await t.test('rollback failure destroys the connection rather than returning it to the pool', async () => {

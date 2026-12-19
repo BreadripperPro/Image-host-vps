@@ -26,7 +26,7 @@
                aria-label="SSH command to generate a management code" readonly spellcheck="false">
         <button type="button" class="sm" data-copy="manageCommand">Copy command</button>
       </div>
-      <a id="codeGeneratorLink" class="button" target="_blank" rel="noopener noreferrer" hidden>Open code generator</a>
+      <a id="codeGeneratorLink" class="button" href="https://codes.example.com/" target="_blank" rel="noopener noreferrer" hidden>Open code generator</a>
     </section>
 
     <!-- Login -->
@@ -57,13 +57,61 @@
         <div class="count" id="countLabel">Loading&hellip;</div>
         <div class="btn-row">
           <a id="databaseAdminBtn" class="button" href="/api/manage/database" target="_blank" rel="noopener noreferrer" hidden>Open phpMyAdmin</a>
-          <button type="button" id="selectAllBtn">Select All</button>
-          <button type="button" id="deleteSelectedBtn" class="danger" disabled>Delete Selected</button>
         </div>
       </div>
 
       <p id="databaseAdminHint" class="hint" hidden>phpMyAdmin uses the local database username and password supplied during server setup.</p>
       <div id="managerMsg" class="msg"></div>
+
+      <details id="backupPanel" class="card backup-panel" aria-labelledby="backupTitle" open>
+        <summary class="backup-summary">
+          <span>
+            <span id="backupTitle" class="backup-summary-title" role="heading" aria-level="2">Backups</span>
+            <span class="hint backup-summary-hint">Create, download, or restore a database-and-images ZIP backup.</span>
+          </span>
+          <span class="backup-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="backup-content">
+          <div class="backup-create-row">
+            <button type="button" id="createBackupBtn" class="primary">Create backup now</button>
+          </div>
+          <div class="codebox ssh-command">
+            <input type="text" class="val" id="backupCommand" value="cd /opt/imagehost &amp;&amp; node scripts/admin.js backup"
+                   aria-label="SSH command to create a backup" readonly spellcheck="false">
+            <button type="button" class="sm" data-copy="backupCommand">Copy command</button>
+          </div>
+          <div id="backupMsg" class="msg" role="status" aria-live="polite"></div>
+          <h3 class="backup-subtitle">Server backups</h3>
+          <div id="backupList" class="backup-list"><p class="hint">Loading backups&hellip;</p></div>
+          <label class="restore-config-option"><input type="checkbox" id="restoreConfigCheckbox" checked> Restore saved config.json too (requires a service restart)</label>
+          <div class="backup-restore">
+            <label for="restoreBackupSelect">Restore a server backup</label>
+            <div class="backup-controls">
+              <select id="restoreBackupSelect" disabled>
+                <option value="">No backups available</option>
+              </select>
+              <button type="button" id="restoreServerBackupBtn" class="danger" disabled>Restore selected</button>
+            </div>
+          </div>
+          <form id="backupUploadForm" class="backup-restore">
+            <label for="backupFile">Or upload a backup ZIP</label>
+            <div class="backup-controls">
+              <input type="file" id="backupFile" accept=".zip,application/zip" required>
+              <button type="submit" id="restoreUploadedBackupBtn" class="danger">Restore uploaded ZIP</button>
+            </div>
+            <p class="hint">Restoring replaces the database and stored images. Both restore methods can restore saved settings while keeping your current database settings and application/Nginx ports. Restart the service to apply restored settings. Older backups without a config keep your current settings.</p>
+          </form>
+        </div>
+      </details>
+
+      <div class="toolbar selection-toolbar">
+        <div class="selection-label">Image selection</div>
+        <div class="btn-row">
+          <button type="button" id="selectAllBtn">Select All</button>
+          <button type="button" id="deleteSelectedBtn" class="danger" disabled>Delete Selected</button>
+        </div>
+      </div>
+
       <div class="grid" id="grid"></div>
       <div id="empty" class="card" style="display:none;text-align:center;color:var(--muted)">
         No images uploaded yet. Generate an upload code over SSH or open the code generator, then upload your first image.

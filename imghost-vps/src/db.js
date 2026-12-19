@@ -119,6 +119,16 @@ async function initializeSchema() {
         }
       }
     }
+    // Older backups may predate custom slugs. Adding only the column leaves
+    // concurrent uploads able to create duplicate public URLs after recovery.
+    const [slugIndex] = await connection.query(
+      'SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?',
+      ['images', 'uq_images_custom_slug']
+    );
+    if (slugIndex.length === 0) {
+      await connection.query('ALTER TABLE `images` ADD UNIQUE KEY `uq_images_custom_slug` (`custom_slug`)');
+      logger.warn('Migration: added missing unique index images.uq_images_custom_slug');
+    }
   } finally {
     connection.release();
   }
@@ -140,7 +150,15 @@ async function withTokenTransaction(type, operation) {
   let reusable = true;
   const lockExpression = "SHA2(CONCAT(DATABASE(), ':imagehost-token:', ?), 256)";
   try {
-    const [rows] = await connection.execute(`SELECT GET_LOCK(${lockExpression}, 5) AS acquired`, [type]);
+    let rows;
+    try {
+      [rows] = await connection.execute(`SELECT GET_LOCK(${lockExpression}, 5) AS acquired`, [type]);
+    } catch (error) {
+      // The server may have acquired its connection-scoped lock before a
+      // response was interrupted. Closing is the only reliable release.
+      reusable = false;
+      throw error;
+    }
     if (Number(rows[0]?.acquired) !== 1) {
       const err = new Error('Code issuance is busy. Please try again.');
       err.status = 503;

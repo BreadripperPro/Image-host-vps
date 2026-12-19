@@ -13,6 +13,7 @@ const MANAGED_ENTRIES = Object.freeze([
 ]);
 const CODE_DIRECTORIES = new Set(['src', 'public', 'scripts', 'deploy']);
 const REPLACED_ENTRIES = [...MANAGED_ENTRIES, 'node_modules'];
+const CONFIG_RESTORE_DROP_IN = 'zz-imagehost-config-restore.conf';
 const DEFAULTS = Object.freeze({
   targetDir: '/opt/imagehost',
   backupRoot: '/opt/imagehost-backups',
@@ -30,24 +31,26 @@ function inside(parent, child) {
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 function overlaps(a, b) { return inside(a, b) || inside(b, a); }
+function configRestoreDropIn(options) { return path.join(`${options.serviceFile}.d`, CONFIG_RESTORE_DROP_IN); }
 function assertRegular(file) {
   const stat = lstat(file);
-  if (!stat || !stat.isFile() || stat.isSymbolicLink()) throw new Error(`Expected a regular file: ${file}`);
+  if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error(`Expected a regular file without links: ${file}`);
 }
 function assertDirectory(directory) {
   const stat = lstat(directory);
-  if (!stat || !stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(directory) !== path.resolve(directory)) {
+  if (!stat || !stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync.native(directory) !== path.resolve(directory)) {
     throw new Error(`Expected a real directory without symlink parents: ${directory}`);
   }
 }
 function assertTree(directory, allowInternalLinks = false) {
-  function visit(file) {
-    const stat = fs.lstatSync(file);
-    if (stat.isSymbolicLink()) {
-      if (!allowInternalLinks || !inside(directory, fs.realpathSync(file))) throw new Error(`Unsafe symlink in release: ${file}`);
-    } else if (stat.isDirectory()) {
-      for (const name of fs.readdirSync(file)) visit(path.join(file, name));
-    } else if (!stat.isFile()) throw new Error(`Special files are not allowed in a release: ${file}`);
+  function visit(parent) {
+    for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+      const file = path.join(parent, entry.name);
+      if (entry.isSymbolicLink()) {
+        if (!allowInternalLinks || !inside(directory, fs.realpathSync.native(file))) throw new Error(`Unsafe symlink in release: ${file}`);
+      } else if (entry.isDirectory()) visit(file);
+      else if (!entry.isFile()) throw new Error(`Special files are not allowed in a release: ${file}`);
+    }
   }
   visit(directory);
 }
@@ -86,13 +89,18 @@ function configFor(directory) {
   const port = configLoader.resolvePort(config.port).port;
   return { ...config, port };
 }
+function readInstalledConfig(targetDir) {
+  // Match the application loader without executing installed code during preflight.
+  const text = fs.readFileSync(path.join(targetDir, 'config.json'), 'utf8');
+  return JSON.parse(text.replace(/^\uFEFF/, ''));
+}
 function protectUploads(targetDir, backupRoot, rawConfig) {
   const uploads = path.resolve(targetDir, rawConfig.uploadsDir || 'uploads');
   let realUploads = uploads;
   // Resolve existing parent links too, including when the last directory is new.
   let ancestor = uploads;
   while (!fs.existsSync(ancestor) && path.dirname(ancestor) !== ancestor) ancestor = path.dirname(ancestor);
-  if (fs.existsSync(ancestor)) realUploads = path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, uploads));
+  if (fs.existsSync(ancestor)) realUploads = path.resolve(fs.realpathSync.native(ancestor), path.relative(ancestor, uploads));
   if (overlaps(uploads, backupRoot) || overlaps(realUploads, backupRoot)) {
     throw new Error('uploadsDir overlaps the private backup directory; move uploads before updating.');
   }
@@ -107,12 +115,58 @@ function assertDestination(options) {
   assertDirectory(options.targetDir);
   assertRegular(path.join(options.targetDir, 'config.json'));
   for (const name of REPLACED_ENTRIES) {
-    if (lstat(path.join(options.targetDir, name))?.isSymbolicLink()) throw new Error(`Refusing to replace a symlink: ${name}`);
+    const file = path.join(options.targetDir, name);
+    if (!lstat(file)) continue;
+    if (CODE_DIRECTORIES.has(name) || name === 'node_modules') assertDirectory(file);
+    else assertRegular(file);
   }
   for (const file of [options.serviceFile, options.nginxFile]) if (exists(file)) assertRegular(file);
-  const config = JSON.parse(fs.readFileSync(path.join(options.targetDir, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
+  assertDirectory(path.dirname(options.serviceFile));
+  const dropIn = configRestoreDropIn(options);
+  if (exists(path.dirname(dropIn))) assertDirectory(path.dirname(dropIn));
+  if (exists(dropIn)) assertRegular(dropIn);
+  const config = readInstalledConfig(options.targetDir);
   protectUploads(options.targetDir, options.backupRoot, config);
   if (overlaps(options.backupRoot, options.targetDir)) throw new Error('The backup directory must be outside the installed application.');
+  const dataBackupDir = path.resolve(options.targetDir, config.backup?.directory || 'backups');
+  if (overlaps(dataBackupDir, options.backupRoot)) throw new Error('The data backup directory must be separate from the updater backup directory.');
+  // Validate against the actual installation, not just the temporary stage.
+  for (const name of [...REPLACED_ENTRIES, 'config.json', '.session-secret', '.git']) {
+    if (overlaps(dataBackupDir, path.join(options.targetDir, name))) throw new Error(`Data backup directory overlaps ${name}.`);
+  }
+  if (overlaps(dataBackupDir, path.resolve(options.targetDir, config.uploadsDir || 'uploads'))) {
+    throw new Error('Data backup directory overlaps uploadsDir.');
+  }
+  // Only the default path is provisioned by the privileged updater. Never
+  // change ownership or permissions of arbitrary administrator-managed paths.
+  if (dataBackupDir !== path.join(options.targetDir, 'backups')) assertDirectory(dataBackupDir);
+  else if (exists(dataBackupDir)) assertDirectory(dataBackupDir);
+}
+
+function prepareDataBackupDirectory(options, rawConfig, deps) {
+  const rawDirectory = rawConfig.backup?.directory || 'backups';
+  const directory = path.resolve(options.targetDir, rawDirectory);
+  if (directory !== path.join(options.targetDir, 'backups')) return;
+  if (overlaps(directory, options.backupRoot)) throw new Error('The data backup directory must be separate from the updater backup directory.');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  assertDirectory(directory);
+  if (process.platform === 'linux') deps.run('chown', ['imagehost:imagehost', directory]);
+  fs.chmodSync(directory, 0o700);
+}
+function prepareConfigRestore(options, deps) {
+  const configFile = path.join(options.targetDir, 'config.json');
+  assertRegular(configFile);
+  if (process.platform === 'linux') deps.run('chown', ['root:imagehost', configFile]);
+  fs.chmodSync(configFile, 0o660);
+  const dropIn = configRestoreDropIn(options);
+  fs.mkdirSync(path.dirname(dropIn), { recursive: true, mode: 0o755 });
+  assertDirectory(path.dirname(dropIn));
+  if (exists(dropIn)) assertRegular(dropIn);
+  // A separate drop-in permits restoring settings under customized units while
+  // retaining their other restrictions and all unrelated administrator edits.
+  const quotedPath = configFile.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%');
+  fs.writeFileSync(dropIn, `# Managed by the imagehost updater: allow authenticated config recovery.\n[Service]\nReadWritePaths="${quotedPath}"\n`, { mode: 0o644 });
+  fs.chmodSync(dropIn, 0o644);
 }
 function healthOnce(config, timeoutMs = 2000) {
   const host = config.host === '0.0.0.0' ? '127.0.0.1' : config.host === '::' ? '::1' : config.host;
@@ -182,11 +236,17 @@ function makeBackup(options, deps, nginxIncluded) {
   for (const name of entries) copy(path.join(options.targetDir, name), path.join(app, name));
   const serviceIncluded = exists(options.serviceFile);
   if (serviceIncluded) copy(options.serviceFile, path.join(backupDir, 'imagehost.service'));
+  const dropIn = configRestoreDropIn(options);
+  const configRestoreDropInIncluded = exists(dropIn);
+  if (configRestoreDropInIncluded) copy(dropIn, path.join(backupDir, CONFIG_RESTORE_DROP_IN));
+  const configStat = fs.statSync(path.join(options.targetDir, 'config.json'));
   const nginxExisted = nginxIncluded && exists(options.nginxFile);
   if (nginxExisted) copy(options.nginxFile, path.join(backupDir, 'nginx.conf'));
   let wasActive = true;
   try { deps.run('systemctl', ['is-active', '--quiet', options.serviceName]); } catch { wasActive = false; }
-  const metadata = { version: 1, targetDir: options.targetDir, entries, serviceIncluded, nginxIncluded, nginxExisted, wasActive };
+  const metadata = { version: 1, targetDir: options.targetDir, entries, serviceIncluded, nginxIncluded, nginxExisted, wasActive,
+    configRestoreDropInIncluded, configMode: configStat.mode & 0o777,
+    configUid: configStat.uid, configGid: configStat.gid };
   fs.writeFileSync(path.join(backupDir, 'metadata.json'), JSON.stringify(metadata, null, 2) + '\n', { mode: 0o600 });
   deps.log(`Previous application backup: ${backupDir}`);
   return { backupDir, metadata };
@@ -202,6 +262,19 @@ function restoreFiles(options, backupDir, metadata, deps) {
   }
   if (metadata.serviceIncluded) writeSystemFile(path.join(backupDir, 'imagehost.service'), options.serviceFile);
   else fs.rmSync(options.serviceFile, { force: true });
+  if (typeof metadata.configRestoreDropInIncluded === 'boolean') {
+    const dropIn = configRestoreDropIn(options);
+    if (metadata.configRestoreDropInIncluded) {
+      fs.mkdirSync(path.dirname(dropIn), { recursive: true, mode: 0o755 });
+      assertDirectory(path.dirname(dropIn));
+      writeSystemFile(path.join(backupDir, CONFIG_RESTORE_DROP_IN), dropIn);
+    } else fs.rmSync(dropIn, { force: true });
+  }
+  if (Number.isInteger(metadata.configMode)) {
+    const configFile = path.join(options.targetDir, 'config.json');
+    if (process.platform === 'linux') deps.run('chown', [`${metadata.configUid}:${metadata.configGid}`, configFile]);
+    fs.chmodSync(configFile, metadata.configMode);
+  }
   if (metadata.nginxIncluded) {
     if (metadata.nginxExisted) writeSystemFile(path.join(backupDir, 'nginx.conf'), options.nginxFile);
     else fs.rmSync(options.nginxFile, { force: true });
@@ -270,11 +343,16 @@ async function updateInstallation(input, dependencies = {}) {
     touched = true;
     deps.log('Installing the new release and restarting imagehost.');
     deps.run('systemctl', ['stop', options.serviceName]);
+    if (!fs.readFileSync(path.join(stage, 'config.json')).equals(fs.readFileSync(path.join(options.targetDir, 'config.json')))) {
+      throw new Error('Configuration changed during update preparation; retry with the current settings.');
+    }
     for (const name of REPLACED_ENTRIES) {
       const destination = path.join(options.targetDir, name);
       fs.rmSync(destination, { recursive: true, force: true });
       fs.renameSync(path.join(stage, name), destination);
     }
+    prepareDataBackupDirectory(options, readInstalledConfig(options.targetDir), deps);
+    prepareConfigRestore(options, deps);
     if (refreshService) writeSystemFile(path.join(options.targetDir, 'deploy', 'imagehost.service'), options.serviceFile);
     else deps.log('Keeping the customized systemd unit; the new bundled unit is in deploy/imagehost.service.');
     if (options.refreshNginx) {
@@ -320,6 +398,11 @@ async function rollbackInstallation(input, dependencies = {}) {
       typeof metadata.nginxIncluded !== 'boolean' || typeof metadata.nginxExisted !== 'boolean') {
     throw new Error('Invalid or incompatible backup metadata.');
   }
+  if ((metadata.configRestoreDropInIncluded !== undefined && typeof metadata.configRestoreDropInIncluded !== 'boolean') ||
+      (metadata.configMode !== undefined && (!Number.isInteger(metadata.configMode) || metadata.configMode < 0 || metadata.configMode > 0o777 ||
+        !Number.isSafeInteger(metadata.configUid) || metadata.configUid < 0 || !Number.isSafeInteger(metadata.configGid) || metadata.configGid < 0))) {
+    throw new Error('Invalid configuration recovery permissions in backup metadata.');
+  }
   assertDirectory(path.join(backupDir, 'app'));
   for (const entry of metadata.entries) {
     const file = path.join(backupDir, 'app', entry);
@@ -327,6 +410,7 @@ async function rollbackInstallation(input, dependencies = {}) {
     else assertRegular(file);
   }
   if (metadata.serviceIncluded) assertRegular(path.join(backupDir, 'imagehost.service'));
+  if (metadata.configRestoreDropInIncluded) assertRegular(path.join(backupDir, CONFIG_RESTORE_DROP_IN));
   if (metadata.nginxExisted) assertRegular(path.join(backupDir, 'nginx.conf'));
   // Keep a way back even when the selected old release fails with today's config.
   const current = makeBackup(options, deps, metadata.nginxIncluded);

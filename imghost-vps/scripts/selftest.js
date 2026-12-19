@@ -78,6 +78,12 @@ db.query = async function query(sql, params = []) {
     return { insertId: id, affectedRows: 1 };
   }
 
+  if (s.startsWith('UPDATE `tokens` SET `revoked_at` = NOW() WHERE `id` = ?')) {
+    const token = TABLES.tokens.find((x) => x.id === params[0] && x.token_hash === params[1] &&
+      x.type === 'management' && x.consumed_at && !x.revoked_at);
+    if (token) token.revoked_at = stamp();
+    return { affectedRows: token ? 1 : 0 };
+  }
   if (/^UPDATE `tokens` SET `revoked_at`/.test(s)) {
     let n = 0;
     for (const t of TABLES.tokens) {
@@ -128,12 +134,12 @@ db.query = async function query(sql, params = []) {
     return t ? [{ id: t.id }] : [];
   }
 
-  if (/^SELECT `id` FROM `tokens`/.test(s)) {
+  if (/^SELECT `token_hash` FROM `tokens`/.test(s)) {
     const now = params[1];
     const t = TABLES.tokens.find(
-      (x) => x.id === Number(params[0]) && x.type === 'management' && !x.revoked_at && (!x.expires_at || x.expires_at > now)
+      (x) => x.id === Number(params[0]) && x.type === 'management' && x.consumed_at && !x.revoked_at && (!x.expires_at || x.expires_at > now)
     );
-    return t ? [{ id: t.id }] : [];
+    return t ? [{ token_hash: t.token_hash }] : [];
   }
 
   if (/^SELECT `id` FROM `images` WHERE `custom_slug`/.test(s)) {
@@ -142,6 +148,13 @@ db.query = async function query(sql, params = []) {
 
   if (/^SELECT `id` FROM `images` WHERE `public_id`/.test(s)) {
     return TABLES.images.filter((r) => r.public_id === params[0] || (params.length > 1 && r.custom_slug === params[1])).slice(0, 1).map((r) => ({ id: r.id }));
+  }
+
+  if (/^SELECT `id`, `public_id`, `original_filename`/.test(s) && /WHERE `custom_slug` = \? OR `public_id` = \?/.test(s)) {
+    return TABLES.images
+      .filter((r) => r.custom_slug === params[0] || r.public_id === params[1])
+      .sort((a, b) => Number(b.custom_slug === params[2]) - Number(a.custom_slug === params[2]))
+      .slice(0, 1);
   }
 
   if (/^INSERT INTO `images`/.test(s)) {
@@ -271,7 +284,7 @@ async function main() {
 
   const validateUploadCode = (code) => postJson('/api/upload/validate', { code });
 
-  console.log('Self-test: personal image host\n' + '='.repeat(62));
+  console.log('Self-test: image host\n' + '='.repeat(62));
 
   /* ---------------- 0. port resolution ---------------- */
   section('0. VPS port resolution');
@@ -304,22 +317,24 @@ async function main() {
     check(`generator config rejects ${label}`, rejected);
   }
   const { deploymentOptions, renderNginx } = require('./configure-vps');
-  const options = deploymentOptions('https://images.mydomain.net', '4123');
+  const options = deploymentOptions('https://images.example.com', '4123');
   const nginx = renderNginx(fs.readFileSync(path.join(__dirname, '../deploy/nginx.conf'), 'utf8'), options, 100);
-  check('Nginx rendering uses the configured upstream port and upload allowance', nginx.includes('127.0.0.1:4123') && nginx.includes('client_max_body_size 101m;') && !/APP_PORT|SERVER_NAME|BODY_LIMIT|HTTP_PORT|TLS_LISTEN/.test(nginx));
+  check('Nginx rendering uses the configured upstream port and upload allowance', nginx.includes('127.0.0.1:4123') && nginx.includes('client_max_body_size 101m;') && !/APP_PORT|SERVER_NAME|BODY_LIMIT|BACKUP_BODY_LIMIT|HTTP_PORT|TLS_LISTEN/.test(nginx));
+  const nginxWithBackup = renderNginx(fs.readFileSync(path.join(__dirname, '../deploy/nginx.conf'), 'utf8'), options, 25, null, 1024);
+  check('Nginx permits configured backup ZIP uploads on the restore route', nginxWithBackup.includes('location = /api/manage/backups/restore') && nginxWithBackup.includes('client_max_body_size 1025m;') && nginxWithBackup.includes('proxy_read_timeout 3600s;'));
   const { generate } = require('./nginx-config');
-  const forwardedConfig = { domain: 'https://images.example.com', host: '127.0.0.1', port: 3000, maxFileSizeMb: 25, nginx: { httpPort: 8080, httpsPort: 8443 } };
+  const forwardedConfig = { domain: 'https://images.example.com', host: '127.0.0.1', port: 3000, maxFileSizeMb: 25, nginx: { httpPort: 23004, httpsPort: 23005 } };
   const forwardedHttp = generate(forwardedConfig);
-  check('forwarded HTTP port is rendered for IPv4 and IPv6', forwardedHttp.includes('listen 8080;') && forwardedHttp.includes('listen [::]:8080;'));
+  check('forwarded HTTP port is rendered for IPv4 and IPv6', forwardedHttp.includes('listen 23004;') && forwardedHttp.includes('listen [::]:23004;'));
   check('HTTP-only config does not create an invalid TLS listener', !forwardedHttp.includes(' ssl;') && !forwardedHttp.includes('ssl_certificate '));
   check('forwarded Nginx still routes phpMyAdmin through session gate', forwardedHttp.includes('location /phpmyadmin/') && forwardedHttp.includes('proxy_pass http://127.0.0.1:3000/api/manage/database-auth;'));
   check('redirects retain the browser-facing port behind origin rules', forwardedHttp.includes('absolute_redirect off;'));
   const tlsConfig = { ...forwardedConfig, nginx: { ...forwardedConfig.nginx, sslCertificate: '/etc/ssl/certs/imagehost.pem', sslCertificateKey: '/etc/ssl/private/imagehost.key' } };
   const forwardedTls = generate(tlsConfig);
-  check('forwarded HTTPS port and certificate paths are rendered', forwardedTls.includes('listen 8443 ssl;') && forwardedTls.includes('listen [::]:8443 ssl;') && forwardedTls.includes('ssl_certificate /etc/ssl/certs/imagehost.pem;') && forwardedTls.includes('ssl_certificate_key /etc/ssl/private/imagehost.key;'));
+  check('forwarded HTTPS port and certificate paths are rendered', forwardedTls.includes('listen 23005 ssl;') && forwardedTls.includes('listen [::]:23005 ssl;') && forwardedTls.includes('ssl_certificate /etc/ssl/certs/imagehost.pem;') && forwardedTls.includes('ssl_certificate_key /etc/ssl/private/imagehost.key;'));
   for (const [label, invalidConfig] of [
-    ['app/public port collision', { ...forwardedConfig, port: 8080 }],
-    ['HTTP/HTTPS port collision', { ...forwardedConfig, nginx: { httpPort: 8080, httpsPort: 8080 } }],
+    ['app/public port collision', { ...forwardedConfig, port: 23004 }],
+    ['HTTP/HTTPS port collision', { ...forwardedConfig, nginx: { httpPort: 23004, httpsPort: 23004 } }],
     ['invalid public port', { ...forwardedConfig, nginx: { httpPort: 70000 } }],
     ['partial certificate config', { ...forwardedConfig, nginx: { sslCertificate: '/etc/cert.pem' } }],
     ['certificate syntax injection', { ...tlsConfig, nginx: { ...tlsConfig.nginx, sslCertificate: '/etc/cert;injected.pem' } }]
@@ -473,7 +488,7 @@ async function main() {
   }
   const indexHtml = await (await fetch(`${base}/`)).text();
   check('index page contains no DB host', !indexHtml.includes('203.0.113.10'));
-  check('index page contains no DB name', !indexHtml.includes('s48751_DATA'));
+  check('index page contains no DB name', !indexHtml.includes('sample_database'));
   check('/uploads/ is not browsable', (await fetch(`${base}/uploads/`)).status === 404);
   check('/manage serves the management page', (await fetch(`${base}/manage`)).status === 200);
   check('/api/health responds ok', (await (await fetch(`${base}/api/health`)).json()).ok === true);
@@ -620,10 +635,22 @@ async function main() {
   check('expired token blocks phpMyAdmin despite signed cookie', (await fetch(`${base}/api/manage/database-auth`, { headers: { Cookie: freshCookie } })).status === 401);
   check('an expired management code cannot be consumed', (await store.consumeToken('management', mgmt2)) === null);
   check('an expired management code cannot log in -> 401', (await postJson('/api/manage/login', { code: mgmt2 })).status === 401);
-  check('an expired management session is rejected -> 401', (await fetch(`${base}/api/manage/images`, { headers: { Cookie: cookie } })).status === 401);
+  check('an expired management session is rejected -> 401', (await fetch(`${base}/api/manage/images`, { headers: { Cookie: freshCookie } })).status === 401);
 
   const mgmt3 = await store.issueToken('management', 20);
-  check('an unexpired management code still works', (await postJson('/api/manage/login', { code: mgmt3 })).status === 200);
+  const lastLogin = await postJson('/api/manage/login', { code: mgmt3 });
+  check('an unexpired management code still works', lastLogin.status === 200);
+  const lastCookie = lastLogin.headers.get('set-cookie').split(';')[0];
+  const current = TABLES.tokens.find(t => t.type === 'management' && !t.revoked_at);
+  const originalHash = current.token_hash;
+  current.token_hash = 'b'.repeat(64);
+  check('a different restored token with the same ID cannot inherit a session', (await fetch(`${base}/api/manage/images`, { headers: { Cookie: lastCookie } })).status === 401);
+  await postJson('/api/manage/logout', {}, lastCookie);
+  check('stale logout cannot revoke a replacement token', !current.revoked_at);
+  current.token_hash = originalHash;
+  const logout = await postJson('/api/manage/logout', {}, lastCookie);
+  check('logout expires the browser cookie', logout.status === 200 && logout.headers.get('set-cookie').includes('Max-Age=0'));
+  check('logout revokes the server-side management session', Boolean(current.revoked_at) && (await fetch(`${base}/api/manage/images`, { headers: { Cookie: lastCookie } })).status === 401);
 
   const stats = await store.getStats();
   check('status stats work after deletes', typeof stats.image_count === 'number' && typeof stats.total_bytes === 'number');
@@ -645,4 +672,3 @@ main().catch((err) => {
   console.error('\nSelf-test crashed:', err);
   process.exitCode = 1;
 });
-

@@ -37,6 +37,70 @@ function normalizeDomain(domain) {
   return d.replace(/\/+$/, '');
 }
 
+function pathsOverlap(a, b) {
+  const relative = path.relative(a, b);
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative)) ||
+    (() => {
+      const reverse = path.relative(b, a);
+      return reverse === '' || (!reverse.startsWith(`..${path.sep}`) && reverse !== '..' && !path.isAbsolute(reverse));
+    })();
+}
+
+function normalizeBackup(value, rootDir = ROOT_DIR) {
+  if (value === undefined) value = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ConfigError('"backup" must be an object.');
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new ConfigError('"backup.enabled" must be true or false.');
+  const directory = value.directory === undefined ? 'backups' : value.directory;
+  if (typeof directory !== 'string' || !directory.trim()) throw new ConfigError('"backup.directory" must be a non-empty path.');
+  const retentionCount = value.retentionCount === undefined ? 10 : Number(value.retentionCount);
+  if (!Number.isSafeInteger(retentionCount) || retentionCount < 1 || retentionCount > 1000) {
+    throw new ConfigError('"backup.retentionCount" must be an integer between 1 and 1000.');
+  }
+  const dailyAt = value.dailyAt === undefined ? '03:00' : value.dailyAt;
+  if (typeof dailyAt !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(dailyAt)) {
+    throw new ConfigError('"backup.dailyAt" must use 24-hour HH:mm format, such as 03:00.');
+  }
+  const maxUploadSizeMb = value.maxUploadSizeMb === undefined ? 1024 : Number(value.maxUploadSizeMb);
+  if (!Number.isSafeInteger(maxUploadSizeMb) || maxUploadSizeMb < 1 || maxUploadSizeMb > 10240) {
+    throw new ConfigError('"backup.maxUploadSizeMb" must be an integer between 1 and 10240.');
+  }
+  const maxRestoreEntrySizeMb = value.maxRestoreEntrySizeMb === undefined ? 2048 : Number(value.maxRestoreEntrySizeMb);
+  if (!Number.isSafeInteger(maxRestoreEntrySizeMb) || maxRestoreEntrySizeMb < 1 || maxRestoreEntrySizeMb > 102400) {
+    throw new ConfigError('"backup.maxRestoreEntrySizeMb" must be an integer between 1 and 102400.');
+  }
+  const maxRestoreTotalSizeMb = value.maxRestoreTotalSizeMb === undefined ? 4096 : Number(value.maxRestoreTotalSizeMb);
+  if (!Number.isSafeInteger(maxRestoreTotalSizeMb) || maxRestoreTotalSizeMb < 1 || maxRestoreTotalSizeMb > 204800) {
+    throw new ConfigError('"backup.maxRestoreTotalSizeMb" must be an integer between 1 and 204800.');
+  }
+  return {
+    enabled: value.enabled !== false,
+    directory: path.resolve(rootDir, directory),
+    retentionCount,
+    dailyAt,
+    maxUploadSizeMb,
+    maxRestoreEntrySizeMb,
+    maxRestoreTotalSizeMb
+  };
+}
+
+function normalizeRateLimits(value) {
+  if (value === undefined) value = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ConfigError('"rateLimits" must be an object.');
+  const windowMinutes = value.windowMinutes === undefined ? 15 : Number(value.windowMinutes);
+  const uploadRequestsPerWindow = value.uploadRequestsPerWindow === undefined ? 60 : Number(value.uploadRequestsPerWindow);
+  const managementLoginRequestsPerWindow = value.managementLoginRequestsPerWindow === undefined ? 10 : Number(value.managementLoginRequestsPerWindow);
+  if (!Number.isSafeInteger(windowMinutes) || windowMinutes < 1 || windowMinutes > 1440) {
+    throw new ConfigError('"rateLimits.windowMinutes" must be an integer between 1 and 1440.');
+  }
+  if (!Number.isSafeInteger(uploadRequestsPerWindow) || uploadRequestsPerWindow < 1 || uploadRequestsPerWindow > 1000000) {
+    throw new ConfigError('"rateLimits.uploadRequestsPerWindow" must be an integer between 1 and 1000000.');
+  }
+  if (!Number.isSafeInteger(managementLoginRequestsPerWindow) || managementLoginRequestsPerWindow < 1 || managementLoginRequestsPerWindow > 1000000) {
+    throw new ConfigError('"rateLimits.managementLoginRequestsPerWindow" must be an integer between 1 and 1000000.');
+  }
+  return { windowMinutes, uploadRequestsPerWindow, managementLoginRequestsPerWindow };
+}
+
 function readConfigFile(filePath) {
   let raw;
   try {
@@ -60,7 +124,7 @@ function readConfigFile(filePath) {
   }
 }
 
-function validate(fileConfig) {
+function validate(fileConfig, rootDir = ROOT_DIR) {
   const errors = [];
   const db = fileConfig.database;
   const validateNumber = (value, name, { integer = false, min = -Infinity, max = Infinity } = {}) => {
@@ -119,6 +183,25 @@ function validate(fileConfig) {
   if (fileConfig.phpMyAdminEnabled !== undefined && typeof fileConfig.phpMyAdminEnabled !== 'boolean') {
     errors.push('"phpMyAdminEnabled" must be true or false.');
   }
+  try {
+    const backup = normalizeBackup(fileConfig.backup, rootDir);
+    const uploadsDir = fileConfig.uploadsDir ?? 'uploads';
+    if (typeof uploadsDir !== 'string' || !uploadsDir.trim()) throw new ConfigError('"uploadsDir" must be a non-empty path.');
+    const uploads = path.resolve(rootDir, uploadsDir);
+    const updaterBackupDir = path.resolve(rootDir, '..', 'imagehost-backups');
+    if (pathsOverlap(backup.directory, uploads)) errors.push('"backup.directory" must be separate from "uploadsDir".');
+    if (pathsOverlap(backup.directory, updaterBackupDir)) errors.push('"backup.directory" must be separate from the updater backup directory.');
+    if (pathsOverlap(uploads, updaterBackupDir)) errors.push('"uploadsDir" must be separate from the updater backup directory.');
+    for (const name of ['index.js', 'config.json', 'config.example.json', '.session-secret', 'package.json', 'package-lock.json', 'README.md', 'src', 'scripts', 'deploy', 'public', 'node_modules', '.git']) {
+      if (pathsOverlap(uploads, path.join(rootDir, name))) {
+        errors.push(`"uploadsDir" must not overlap the application path "${name}".`);
+      }
+      if (pathsOverlap(backup.directory, path.join(rootDir, name))) {
+        errors.push(`"backup.directory" must not overlap the application path "${name}".`);
+      }
+    }
+  } catch (err) { errors.push(err.message); }
+  try { normalizeRateLimits(fileConfig.rateLimits); } catch (err) { errors.push(err.message); }
   try { normalizeCodeGenerator(fileConfig.codeGenerator); } catch (err) { errors.push(err.message); }
   if (fileConfig.codeGenerator?.enabled === true && (fileConfig.trustProxy !== true || (fileConfig.host && fileConfig.host !== '127.0.0.1'))) {
     errors.push('Remote code generation requires host "127.0.0.1" and trustProxy true behind the supplied HTTPS Nginx proxy.');
@@ -160,13 +243,15 @@ function resolvePort(filePort) {
 }
 
 function load() {
-  const fileConfig = readConfigFile(CONFIG_PATH);
+  return fromObject(readConfigFile(CONFIG_PATH));
+}
 
+function fromObject(fileConfig, { rootDir = ROOT_DIR, configPath = path.join(rootDir, 'config.json') } = {}) {
   if (typeof fileConfig !== 'object' || fileConfig === null || Array.isArray(fileConfig)) {
     throw new ConfigError(`${CONFIG_PATH} must contain a JSON object.`);
   }
 
-  const errors = validate(fileConfig);
+  const errors = validate(fileConfig, rootDir);
   if (errors.length) {
     throw new ConfigError(
       `Invalid configuration in ${CONFIG_PATH}:\n` +
@@ -176,11 +261,12 @@ function load() {
   }
 
   const db = fileConfig.database;
-  const uploadsDir = path.resolve(ROOT_DIR, fileConfig.uploadsDir || 'uploads');
+  const uploadsDir = path.resolve(rootDir, fileConfig.uploadsDir || 'uploads');
+  const backup = normalizeBackup(fileConfig.backup, rootDir);
 
   return {
-    rootDir: ROOT_DIR,
-    configPath: CONFIG_PATH,
+    rootDir,
+    configPath,
     database: {
       host: db.host,
       port: Number(db.port) || 3306,
@@ -197,7 +283,15 @@ function load() {
     phpMyAdminEnabled: fileConfig.phpMyAdminEnabled === true,
     codeGenerator: normalizeCodeGenerator(fileConfig.codeGenerator),
     uploadsDir,
-    publicDir: path.join(ROOT_DIR, 'public'),
+    backup: {
+      ...backup,
+      directory: backup.directory,
+      maxUploadSizeBytes: backup.maxUploadSizeMb * 1024 * 1024,
+      maxRestoreEntrySizeBytes: backup.maxRestoreEntrySizeMb * 1024 * 1024,
+      maxRestoreTotalSizeBytes: backup.maxRestoreTotalSizeMb * 1024 * 1024
+    },
+    rateLimits: normalizeRateLimits(fileConfig.rateLimits),
+    publicDir: path.join(rootDir, 'public'),
     maxFileSizeBytes: Math.round((Number(fileConfig.maxFileSizeMb) || 25) * 1024 * 1024),
     allowSvg: fileConfig.allowSvg === true,
     publicIdLength: Math.min(Math.max(Number(fileConfig.publicIdLength) || 6, 4), 16),
@@ -207,7 +301,7 @@ function load() {
         ? null
         : Math.max(Number(fileConfig.uploadTokenTtlHours), 1),
     trustProxy: fileConfig.trustProxy === true,
-    sessionSecretFile: path.join(ROOT_DIR, '.session-secret')
+    sessionSecretFile: path.join(rootDir, '.session-secret')
   };
 }
 
@@ -224,4 +318,4 @@ function ensureUploadsDir(uploadsDir) {
   }
 }
 
-module.exports = { load, ensureUploadsDir, normalizeDomain, resolvePort, readConfigFile, normalizeCodeGenerator, ConfigError, CONFIG_PATH, ROOT_DIR };
+module.exports = { load, fromObject, ensureUploadsDir, normalizeDomain, resolvePort, readConfigFile, normalizeCodeGenerator, normalizeBackup, normalizeRateLimits, ConfigError, CONFIG_PATH, ROOT_DIR };

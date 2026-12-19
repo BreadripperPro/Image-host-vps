@@ -13,7 +13,7 @@ function generate(config) {
   if (config.host && config.host !== '127.0.0.1') throw new Error('This Nginx template requires the app host to be 127.0.0.1.');
   if (Boolean(nginx.sslCertificate) !== Boolean(nginx.sslCertificateKey)) throw new Error('Configure both sslCertificate and sslCertificateKey, or neither.');
   const tls = nginx.sslCertificate ? { certificate: nginx.sslCertificate, key: nginx.sslCertificateKey } : null;
-  return renderNginx(fs.readFileSync(path.join(__dirname, '../deploy/nginx.conf'), 'utf8'), options, config.maxFileSizeMb ?? 25, tls);
+  return renderNginx(fs.readFileSync(path.join(__dirname, '../deploy/nginx.conf'), 'utf8'), options, config.maxFileSizeMb ?? 25, tls, config.backup?.maxUploadSizeMb ?? 1024);
 }
 
 if (require.main === module) {

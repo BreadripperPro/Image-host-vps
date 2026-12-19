@@ -1,10 +1,12 @@
 {
-  "name": "imagehost-codegen",
+  "name": "imagehost-private-codegen",
   "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Cloudflare Access protected private image-host code generator",
-  "engines": { "node": ">=22.0.0" },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
     "check": "node --check src/index.js && node --check src/ui.js && node --check src/script.js",
     "test": "node --test",
@@ -12,5 +14,7 @@
     "deploy": "wrangler deploy",
     "dry-run": "wrangler deploy --dry-run"
   },
-  "devDependencies": { "wrangler": "^4.0.0" }
+  "devDependencies": {
+    "wrangler": "^4.175.0"
+  }
 }

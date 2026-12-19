@@ -207,6 +207,19 @@ async function findImageByPublicId(publicId) {
   return rows[0] || null;
 }
 
+async function findImageByIdentifier(identifier) {
+  const rows = await db.query(
+    `SELECT \`id\`, \`public_id\`, \`original_filename\`, \`stored_filename\`, \`custom_slug\`,
+            \`mime_type\`, \`byte_size\`, \`upload_time\`
+       FROM \`images\`
+      WHERE \`custom_slug\` = ? OR \`public_id\` = ?
+      ORDER BY CASE WHEN \`custom_slug\` = ? THEN 0 ELSE 1 END
+      LIMIT 1`,
+    [identifier, identifier, identifier]
+  );
+  return rows[0] || null;
+}
+
 async function findImageBySlug(slug) {
   const rows = await db.query(
     `SELECT \`id\`, \`public_id\`, \`original_filename\`, \`stored_filename\`, \`custom_slug\`,
@@ -268,6 +281,7 @@ module.exports = {
   insertImage,
   findImageByPublicId,
   findImageBySlug,
+  findImageByIdentifier,
   listImages,
   getImagesByIds,
   deleteImageRecords,

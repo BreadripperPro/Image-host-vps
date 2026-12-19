@@ -50,10 +50,10 @@ function fixture(t, { uploadsDir = 'uploads' } = {}) {
   makeRelease(targetDir, 'old');
   makeRelease(sourceDir, 'new');
   const config = {
-    database: { host: '127.0.0.1', port: 3306, database: 'imagehost', user: 'imagehost', password: 'b67ba95da39c4310f48efbc8f7a6b8cd' },
+    database: { host: '127.0.0.1', port: 3306, database: 'imagehost', user: 'imagehost', password: 'test-only-placeholder-password' },
     domain: 'https://images.fixture.test', host: '127.0.0.1', port: 24680,
     uploadsDir, trustProxy: true, phpMyAdminEnabled: true,
-    nginx: { httpPort: 8080, httpsPort: 8443, sslCertificate: null, sslCertificateKey: null },
+    nginx: { httpPort: 23004, httpsPort: 23005, sslCertificate: null, sslCertificateKey: null },
     codeGenerator: { enabled: true, url: 'https://codes.example.com', sharedSecret: 'a'.repeat(64) }
   };
   write(path.join(targetDir, 'config.json'), JSON.stringify(config, null, 2) + '\n');
@@ -96,6 +96,7 @@ function fixture(t, { uploadsDir = 'uploads' } = {}) {
         if (args[0] === 'restart' && state.restartFailures.length) throw state.restartFailures.shift();
         return '';
       }
+      if (name === 'chown') return '';
       if (name === 'nginx' && args.includes('-t')) {
         state.nginxChecks++;
         if (state.nginxFailures.has(state.nginxChecks)) throw state.nginxFailures.get(state.nginxChecks);
@@ -146,6 +147,7 @@ test('update installs the full release while preserving configuration, secrets, 
   const f = fixture(t);
   const configBefore = textAt(f.targetDir, 'config.json');
   const imageBefore = fs.readFileSync(path.join(f.targetDir, 'uploads/old-image.bin'));
+  const parentMode = fs.statSync(f.targetDir).mode & 0o777;
   const result = await updateInstallation(f.options, f.dependencies);
   assert.equal(result.rolledBack, false);
   assert.equal(result.refreshedNginx, false);
@@ -154,9 +156,21 @@ test('update installs the full release while preserving configuration, secrets, 
   assert.match(textAt(f.targetDir, 'index.js'), /new application/);
   assert.equal(textAt(f.targetDir, 'node_modules/fixture-dependency/version.txt'), 'new locked dependency\n');
   assert.equal(textAt(f.targetDir, 'config.json'), configBefore);
+  const dropIn = path.join(`${f.serviceFile}.d`, 'zz-imagehost-config-restore.conf');
+  const quotedPath = path.join(f.targetDir, 'config.json').replace(/\\/g, '\\\\');
+  assert.ok(fs.readFileSync(dropIn, 'utf8').includes(`ReadWritePaths="${quotedPath}"`), 'config recovery is allowed without exposing the app directory');
+  if (process.platform === 'linux') {
+    assert.equal(fs.statSync(path.join(f.targetDir, 'config.json')).mode & 0o777, 0o660, 'the service group can update only the existing config file');
+    assert.equal(fs.statSync(f.targetDir).mode & 0o777, parentMode, 'the updater does not make the application directory writable');
+    assert.ok(commands(f, 'chown').some((event) => event.args[0] === 'root:imagehost' && event.args[1] === path.join(f.targetDir, 'config.json')));
+  }
   assert.equal(textAt(f.targetDir, '.session-secret'), 'existing-session-secret-do-not-change\n');
   assert.deepEqual(fs.readFileSync(path.join(f.targetDir, 'uploads/old-image.bin')), imageBefore);
   assert.equal(textAt(f.targetDir, 'private-note.txt'), 'local unmanaged file\n');
+  assert.ok(fs.statSync(path.join(f.targetDir, 'backups')).isDirectory(), 'default data backup directory is provisioned');
+  if (process.platform === 'linux') {
+    assert.equal(fs.statSync(path.join(f.targetDir, 'backups')).mode & 0o777, 0o700, 'data backup directory is private');
+  }
   assert.equal(fs.existsSync(path.join(f.targetDir, 'uploads/unwanted-image.bin')), false);
   assert.equal(fs.existsSync(path.join(f.targetDir, 'public/removed-in-new-release.txt')), false);
   assert.equal(fs.readFileSync(f.nginxFile, 'utf8'), 'existing custom Nginx configuration\n');
@@ -167,6 +181,38 @@ test('update installs the full release while preserving configuration, secrets, 
   const checkIndex = f.events.findIndex((event) => event.command === 'node' && event.args.some((arg) => /check\.js$/.test(arg)));
   assert.ok(checkIndex >= 0 && stopIndex > checkIndex, 'release validation happens before downtime');
   assert.equal(commands(f, 'nginx').length, 0);
+});
+
+test('update and manual rollback preserve a BOM-prefixed config and honor its settings', async (t) => {
+  const f = fixture(t);
+  const config = { ...f.config, backup: { directory: 'custom-backups' } };
+  const customDirectory = path.join(f.targetDir, config.backup.directory);
+  fs.mkdirSync(customDirectory, { mode: 0o750 });
+  const originalMode = fs.statSync(customDirectory).mode;
+  const saved = '\uFEFF' + JSON.stringify(config, null, 2) + '\n';
+  write(path.join(f.targetDir, 'config.json'), saved);
+
+  const result = await updateInstallation(f.options, f.dependencies);
+  assert.equal(result.rolledBack, false);
+  assert.equal(textAt(f.targetDir, 'config.json'), saved);
+  assert.equal(fs.statSync(customDirectory).mode, originalMode);
+  assert.ok(!commands(f, 'chown').some(event => event.args.includes(customDirectory)));
+  assert.equal(f.state.healthConfigs.at(-1).port, config.port);
+
+  await rollbackInstallation({ ...f.options, backupDir: result.backupDir }, f.dependencies);
+  assert.match(textAt(f.targetDir, 'index.js'), /old application/);
+  assert.equal(textAt(f.targetDir, 'config.json'), saved);
+  assert.equal(f.state.healthConfigs.at(-1).port, config.port);
+});
+
+test('update preflight checks actual data paths before stopping the service', async (t) => {
+  const f = fixture(t);
+  for (const directory of [path.join(f.targetDir, 'public'), path.join(f.root, 'not-provisioned')]) {
+    write(path.join(f.targetDir, 'config.json'), JSON.stringify({ ...f.config, backup: { directory } }));
+    await assert.rejects(updateInstallation(f.options, f.dependencies), /overlaps|real directory/);
+    assertNeverStopped(f);
+  }
+  assert.equal(fs.existsSync(path.join(f.root, 'not-provisioned')), false);
 });
 
 test('an incomplete uploaded release is rejected before touching the live app', async (t) => {
@@ -183,10 +229,14 @@ test('a customized systemd unit and local drop-ins are retained during updates',
   const customUnit = '[Service]\nReadWritePaths=/srv/imagehost-custom-uploads\n';
   const dropIn = path.join(f.root, 'systemd/imagehost.service.d/override.conf');
   write(f.serviceFile, customUnit);
-  write(dropIn, '[Service]\nMemoryMax=256M\n');
+  const customDropIn = '[Service]\nMemoryMax=256M\nReadWritePaths=\nReadWritePaths=/srv/imagehost-custom-uploads\n';
+  write(dropIn, customDropIn);
   await updateInstallation(f.options, f.dependencies);
   assert.equal(fs.readFileSync(f.serviceFile, 'utf8'), customUnit);
-  assert.equal(fs.readFileSync(dropIn, 'utf8'), '[Service]\nMemoryMax=256M\n');
+  assert.equal(fs.readFileSync(dropIn, 'utf8'), customDropIn);
+  const managedDropIn = path.join(`${f.serviceFile}.d`, 'zz-imagehost-config-restore.conf');
+  assert.match(fs.readFileSync(managedDropIn, 'utf8'), /\[Service\]\nReadWritePaths=/);
+  assert.ok(path.basename(managedDropIn) > path.basename(dropIn), 'the narrow exception follows the conventional administrator override');
   assert.match(textAt(f.targetDir, 'deploy/imagehost.service'), /new imagehost/);
   assert.equal(f.state.healthConfigs.length, 1);
 });
@@ -212,13 +262,36 @@ test('dependency preparation failure leaves the running installation intact', as
 test('failed health check restores previous code, dependencies and service unit', async (t) => {
   const f = fixture(t);
   const before = liveSnapshot(f);
+  const configMode = fs.statSync(path.join(f.targetDir, 'config.json')).mode & 0o777;
   f.state.healthFailure = new Error('simulated new release health failure');
   await assert.rejects(updateInstallation(f.options, f.dependencies), /simulated new release health failure/);
   assert.deepEqual(liveSnapshot(f), before);
   assert.equal(fs.readFileSync(f.serviceFile, 'utf8'), f.serviceBefore);
+  assert.equal(fs.existsSync(path.join(`${f.serviceFile}.d`, 'zz-imagehost-config-restore.conf')), false, 'failed installation removes the newly added managed permission exception');
+  if (process.platform === 'linux') assert.equal(fs.statSync(path.join(f.targetDir, 'config.json')).mode & 0o777, configMode, 'failed installation restores prior config permissions');
   assert.equal(fs.readFileSync(f.nginxFile, 'utf8'), 'existing custom Nginx configuration\n');
   assert.ok(commands(f, 'systemctl', 'restart').length >= 2, 'previous service is restarted after recovery');
   assert.ok(f.state.healthConfigs.length >= 2, 'recovered installation is checked too');
+});
+
+test('a failed update restores an existing config-recovery drop-in exactly', async (t) => {
+  const f = fixture(t);
+  const dropIn = path.join(`${f.serviceFile}.d`, 'zz-imagehost-config-restore.conf');
+  const previous = '# Previous imagehost managed exception\n[Service]\nReadWritePaths=/old/config.json\n';
+  write(dropIn, previous);
+  f.state.healthFailure = new Error('simulated new release failure');
+  await assert.rejects(updateInstallation(f.options, f.dependencies), /simulated new release failure/);
+  assert.equal(fs.readFileSync(dropIn, 'utf8'), previous);
+});
+
+test('a symlinked service drop-in directory is rejected before stopping the live app', async (t) => {
+  const f = fixture(t);
+  const outside = path.join(f.root, 'external-drop-ins');
+  if (!directoryLink(t, outside, `${f.serviceFile}.d`)) return;
+  write(path.join(outside, 'existing.conf'), '# Leave external files untouched\n');
+  await assert.rejects(updateInstallation(f.options, f.dependencies), /real directory without symlink parents/);
+  assertNeverStopped(f);
+  assert.deepEqual(fs.readdirSync(outside), ['existing.conf']);
 });
 
 test('optional Nginx refresh rolls back all application and infrastructure changes if validation fails', async (t) => {
@@ -319,6 +392,7 @@ test('manual rollback restores the saved release while retaining records and con
   assert.equal(textAt(f.targetDir, 'uploads/after-update.bin'), 'new user image\n');
   assert.equal(textAt(f.targetDir, '.session-secret'), 'existing-session-secret-do-not-change\n');
   assert.equal(fs.readFileSync(f.serviceFile, 'utf8'), f.serviceBefore);
+  assert.equal(fs.existsSync(path.join(`${f.serviceFile}.d`, 'zz-imagehost-config-restore.conf')), false, 'manual rollback restores the earlier unit sandbox');
   assert.equal(f.state.healthConfigs.at(-1).port, 24681);
 });
 

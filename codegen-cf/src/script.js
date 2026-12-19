@@ -36,6 +36,7 @@ export const APP_SCRIPT = String.raw`(() => {
     const seconds = Math.max(0, Math.ceil((Date.parse(result.expiresAt) - Date.now()) / 1000));
     if (seconds === 0) {
       clearResult(type);
+      if (!busy) resetButtons();
       status(type, 'This code has expired. Generate a new code.', 'error');
       return;
     }

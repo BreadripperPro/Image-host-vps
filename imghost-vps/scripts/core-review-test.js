@@ -24,14 +24,17 @@ test('malformed management cookies are unauthenticated instead of throwing', () 
 });
 
 test('valid management cookies still round-trip with URL encoding and unrelated cookies', () => {
-  const token = session.create(SECRET, { tokenId: 17, ttlSeconds: 60 });
+  const tokenHash = 'a'.repeat(64);
+  const token = session.create(SECRET, { tokenId: 17, tokenHash, ttlSeconds: 60 });
   const decoded = session.readCookie({ headers: { cookie: `other=value; imgmgmt=${encodeURIComponent(token)}; last=value` } });
   assert.equal(decoded, token);
   assert.equal(session.verify(decoded, SECRET).tid, 17);
+  assert.equal(session.verify(decoded, SECRET).binding, session.tokenBinding(SECRET, tokenHash));
+  assert.ok(!Buffer.from(token.split('.')[0], 'base64url').toString().includes(tokenHash));
 });
 
 test('signed sessions reject extra segments and invalid or expired expiry values', () => {
-  const valid = session.create(SECRET, { tokenId: 17, ttlSeconds: 60 });
+  const valid = session.create(SECRET, { tokenId: 17, tokenHash: 'b'.repeat(64), ttlSeconds: 60 });
   assert.equal(session.verify(valid + '.extra', SECRET), null);
   assert.equal(session.verify(valid + '.', SECRET), null);
   for (const exp of ['invalid', String(Date.now() + 60000), true, null, 0, Date.now() - 1000]) {
